@@ -324,7 +324,7 @@ socket is enabled and the service starts on demand.
 | Claude Code, local desktop session, `AGENT_SUDO_BACKEND=telegram` | OK: request 5049b828, Approve + TOTP, `id -u` printed `0`, exit 0; `log.tsv` row `approved 0 … telegram`; root log created 0600 |
 | Claude Code over Remote Control | not run separately: the session runs on the desktop with the same environment as the row above, so with an explicit `telegram` backend nothing differs. What Remote Control does need is the backend picked without the user setting it (phase 5) |
 | ssh session | not run: no sshd on this desktop. Covered in part by the hermetic test without a display |
-| Antigravity | to do: needs an interactive session (headless `agy -p` denies every tool) |
+| Antigravity | headless `agy -p` denies every tool; see the run with `--dangerously-skip-permissions` below |
 | Codex, sandboxed | blocked as expected: inside `codex sandbox` (`NoNewPrivs 1`), `connect()` to the socket fails with EPERM, also with `sandbox_workspace_write.network_access=true`. Codex must escalate the `agent-sudo` call, as the skill already says. Escalated run: see below |
 | `NoNewPrivileges` systemd user service (`systemd-run --user -p NoNewPrivileges=yes`, standing in for the nanobot gateway) | OK: `NoNewPrivs 1` in the service, request 82de5a83 approved with TOTP, `id -u` printed `0`, exit 0. The nanobot broker tool itself is still to do (broker repository) |
 | nanobot broker `root_request` (from Telegram) | OK: approved with TOTP, `id -u` → `0` |
@@ -332,6 +332,7 @@ socket is enabled and the service starts on demand.
 | Pi 1.8.0, `pi -p`, default `auto`, screen locked | OK: `auto` printed "seems away from the desktop (screen locked)", request 123dab49 approved with TOTP, Pi got `0`, exit 0, `log.tsv` row `Pi approved 0 telegram` |
 | Codex 0.174.0, `codex exec` with its default sandbox | as the skill says: Codex asked for escalation before running `agent-sudo`; `codex exec` can't grant it ("approval request failed"), so nothing reached the phone. An escalated run needs an interactive Codex session the user approves |
 | Codex 0.174.0, `codex exec -s danger-full-access` (standing in for an escalated call), default `auto`, screen locked | OK: Codex read the skill, ran `timeout 10m agent-sudo --reason … -- id -u` (it honoured the long tool timeout), `auto` picked the phone (screen locked), request b532c571 approved with TOTP in 18 s, Codex got `0`, exit 0, `log.tsv` row `Codex approved 0 telegram` |
+| Antigravity CLI 1.5.24, `agy --dangerously-skip-permissions -p`, default `auto`, screen locked | OK: request bc1e4e2e approved with TOTP, `id -u` → `0`, exit 0, `log.tsv` row `Antigravity CLI approved 0 telegram`. agy ran the call as a background task and waited for it, against the skill's "don't background it"; harmless here since it waited, but worth watching |
 
 ## Codex review fixes (2026-12-04)
 
