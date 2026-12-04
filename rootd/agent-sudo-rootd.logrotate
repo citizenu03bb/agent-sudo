@@ -11,13 +11,5 @@
     create 0600 root root
 }
 
-# Output of processes an approved command left running, one file per request.
-# Rotated monthly and dropped: older files are deleted rather than kept.
-/var/log/agent-sudo-rootd/background-*.log {
-    monthly
-    maxsize 10M
-    rotate 0
-    missingok
-    notifempty
-    nocreate
-}
+# The background-<request>.log files beside it are pruned by the daemon after
+# 90 days (each is capped when written), so they need no stanza here.

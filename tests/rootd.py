@@ -60,7 +60,7 @@ class FakeTelegram:
                 if self.headers.get("Content-Type", "").startswith("application/json"):
                     params = json.loads(body)
                 else:
-                    params = {"raw": body.decode("utf-8", "replace")}
+                    params = {"raw": body.decode("latin-1")}     # every byte survives
                 self._send(200, {"ok": True, "result": fake.handle(method, params)})
 
             def _send(self, code, obj):
@@ -307,6 +307,7 @@ class TapOnly(RootdTest):
         doc = self.tg.wait_call("sendDocument")
         self.assertIn('filename="stdin-', doc["raw"])
         self.assertIn(".bin", doc["raw"])
+        self.assertIn("\r\n\x00\x01\xff\r\n", doc["raw"])        # the exact bytes, as the part's body
         msg = self.tg.request_message()
         self.assertIn("3 bytes, sha256", msg["text"])
         self.assertIn("not UTF-8 text", msg["text"])
@@ -468,8 +469,8 @@ class TapOnly(RootdTest):
         import socket
         import struct
         marker = self.tmp / "marker"
-        body = json.dumps({"argv": ["touch", str(marker)], "cwd": str(self.work), "reason": "r",
-                           "stdin": base64.b64encode(b"").decode()}).encode()
+        body = json.dumps({"protocol": 2, "argv": ["touch", str(marker)], "cwd": str(self.work),
+                           "reason": "r", "stdin": base64.b64encode(b"").decode()}).encode()
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.connect(self.sock)
         s.sendall(struct.pack(">I", len(body)) + body)
@@ -481,6 +482,41 @@ class TapOnly(RootdTest):
                           lambda q: q.get("text") == "Unknown or finished request.")
         s.close()
         self.assertFalse(marker.exists())
+
+    def test_an_older_client_is_refused(self):
+        import base64
+        import socket
+        import struct
+        body = json.dumps({"argv": ["true"], "cwd": str(self.work), "reason": "r",
+                           "stdin": base64.b64encode(b"").decode()}).encode()   # no protocol: fds era
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.sock)
+        s.sendall(struct.pack(">I", len(body)) + body)
+        rep = json.loads(s.makefile("rb").readline())
+        s.close()
+        self.assertEqual((rep["status"], rep["rc"]), ("error", 69))
+        self.assertIn("older than agent-sudo-rootd", rep["message"])
+        self.assertFalse(any(m == "sendMessage" for m, _ in self.tg.calls))
+
+    def test_one_daemon_per_state_dir(self):
+        cfg = self.config(socket=self.tmp / "other.sock")
+        r = subprocess.run([sys.executable, str(DAEMON), "serve", "--config", str(cfg),
+                            "--allow-non-root"], capture_output=True, text=True, timeout=15)
+        self.config()                        # put the first daemon's config back for restarts
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("another agent-sudo-rootd is using", r.stderr)
+        self.assertFalse(os.path.exists(self.tmp / "other.sock"))
+
+    def test_completion_record_failure_still_reports_the_exit(self):
+        # The command makes the log unsafe, so the record after it can't be written.
+        p = self.client("sh", "-c", f"chmod 666 {self.log}; exit 3")
+        self.tg.press(self.tg.request_message(), "a")
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 3)              # it ran: the real exit code, not "not run"
+        self.tg.wait_call("editMessageText",
+                          lambda q: "Ran: exit 3" in q["text"] and "could not be written" in q["text"])
+        self.assertEqual([r[2] for r in self.log_rows()][-1], "started")
+        self.log.chmod(0o600)
 
     def test_connection_cap(self):
         import socket
@@ -569,7 +605,33 @@ class TapOnly(RootdTest):
         self.wait_for(marker.exists, what="the writer past the cap")
         f = next((self.tmp / "bg").glob("background-*.log"))
         self.wait_for(lambda: "discarded" in f.read_text(), what="the cap note")
-        self.assertTrue(f.read_text().startswith("x" * 1000 + "\n[agent-sudo-rootd: 1000 bytes kept"))
+        self.assertEqual(f.read_text(), "x" * 1000 + "\n[agent-sudo-rootd: 1000 bytes kept; later "
+                                         "output was read and discarded]\n")
+
+    def test_output_exactly_at_the_cap_has_no_note(self):
+        self.restart(background_cap=1000)
+        marker = self.tmp / "marker"
+        p = self.client("sh", "-c", f"(sleep 2; head -c 1000 /dev/zero | tr '\\0' x && touch {marker}) &")
+        self.tg.press(self.tg.request_message(), "a")
+        self.assertEqual(self.finish(p)[0], 0)
+        self.wait_for(marker.exists, what="the writer")
+        f = next((self.tmp / "bg").glob("background-*.log"))
+        time.sleep(0.5)
+        self.assertEqual(f.read_text(), "x" * 1000)
+
+    def test_old_background_files_are_pruned(self):
+        bg = self.tmp / "bg"
+        bg.mkdir(mode=0o700, exist_ok=True)
+        old, recent = bg / "background-0123abcd.log", bg / "background-4567cdef.log"
+        for f, days in ((old, 100), (recent, 10)):
+            f.write_text("x")
+            t = time.time() - days * 86400
+            os.utime(f, (t, t))
+        p = self.client("sh", "-c", "echo now; (sleep 2; echo late) &")
+        self.tg.press(self.tg.request_message(), "a")
+        self.assertEqual(self.finish(p)[0], 0)
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
 
     def test_silent_background_process_leaves_no_file(self):
         p = self.client("sh", "-c", "sleep 2 &")
@@ -1036,6 +1098,11 @@ class Units(unittest.TestCase):
         self.assertEqual(rootd.visible("x\u200by\nz"), "x⟦U+200B⟧y⟦U+000A⟧z")
         self.assertEqual(rootd.visible("x\ny\tz", multiline=True), "x\ny\tz")
         self.assertEqual(rootd.visible("caf\u00e9 \u00a0"), "café ⟦U+00A0⟧")
+        # Variation selectors change how the previous character looks; a written-out
+        # marker must not pass for an escaped character.
+        self.assertEqual(rootd.visible("a\ufe0fb\U000e0100"), "a⟦U+FE0F⟧b⟦U+E0100⟧")
+        self.assertEqual(rootd.visible("⟦U+200B⟧"), "⟦U+27E6⟧U+200B⟧")
+        self.assertTrue(rootd.quote_arg("x⟦y").startswith("$'"))
 
     def test_log_fields_are_escaped_and_capped(self):
         self.assertEqual(rootd.log_escape("a\tb\x1b[31m"), "a\\tb\\x1b[31m")

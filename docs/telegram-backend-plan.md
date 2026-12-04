@@ -380,3 +380,43 @@ A Codex review of phases 1-5 found 23 issues; all are fixed, with tests:
 - Not changed: refusing to run code from user-writable folders is policy, not
   authentication; the README says so. When away detection can't tell, `auto`
   assumes the desktop, as documented.
+
+## Final review fixes (2026-12-04)
+
+A second Codex review of the fixes above. Changed:
+
+- **Errors after launch** never read as "not run". "approved" reaches the
+  client before the "started" record, which is fsynced before root acts; if
+  that record can't be written, nothing runs (`"ran": false`). After the
+  command, a failed completion record only adds a note to the phone's "Ran"
+  edit; the client still gets the real exit code. An `error` after the start
+  without `"ran": false` is reported as `lost` (result unknown, don't rerun).
+- **Relay**: no feeder thread; stdin is written non-blocking from the
+  selector loop. Output already queued when the command exits is relayed
+  (up to 2 s / 16 MiB) before the leftovers go to the drainer. A failed
+  reply shuts the connection down.
+- **Protocol**: requests carry `"protocol": 2`; an older client, which still
+  expected passed fds, is refused with 69 and told to update.
+- **Escaping**: variation selectors (U+FE00–FE0F, U+E0100–E01EF) and `⟦`
+  itself are escaped, so a written-out `⟦U+200B⟧` can't pass for an escape.
+  The stdin preview is built from its first 2000 characters only; the
+  request file renders at most 64 KiB of stdin (the exact bytes are attached).
+- **State and files**: one daemon per `state_dir` (flock on `state_dir/lock`);
+  config, state and log are opened `O_NONBLOCK` (a FIFO can't hang the
+  daemon); log lines are written in full. A socket bound by a daemon that
+  then fails to start is removed.
+- **Background logs**: the drainer counts bytes actually written and notes a
+  cap only when something was dropped; `background_cap` must be ≥ 1. The
+  daemon deletes `background-*.log` older than 90 days at each hand-off;
+  the logrotate stanza is gone (it could unlink a file still being written).
+- **nanobot broker** (separate repo): agent-sudo runs in its own session and
+  the group is killed if SIGTERM doesn't stop it; stdin is fed from a thread,
+  the deadline counts from spawn, and output collected so far is returned
+  even if a reader is still blocked. No outcome means "may have run".
+  `rotate-telegram-token` sends tokens only to Telegram or localhost, writes
+  the symlink's target with mode 0600, and removes its temp file on failure.
+- Not changed: code in user-writable folders (policy, documented); an option
+  to turn TOTP off (setup can, deliberately); a code replied to the request
+  message itself (it is that request's message); `auto` assuming the desktop
+  when away checks are inconclusive; anything that needs root or the same uid
+  as the daemon to tamper with (outcome file, state dir, standalone socket).

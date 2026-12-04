@@ -26,6 +26,7 @@ import sys
 
 EX_USAGE, EX_UNAVAILABLE, EX_DENIED = 64, 69, 77
 DEFAULT_SOCKET = "/run/agent-sudo-rootd.sock"
+PROTOCOL = 2   # must match agent-sudo-rootd
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -61,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.stdin_file:
         with open(args.stdin_file, "rb") as fh:
             stdin = fh.read()
-    payload = {"argv": args.command, "cwd": os.getcwd(), "reason": args.reason,
+    payload = {"protocol": PROTOCOL, "argv": args.command, "cwd": os.getcwd(), "reason": args.reason,
                "agent": args.agent, "stdin": base64.b64encode(stdin).decode()}
     if args.timeout:
         payload["timeout"] = args.timeout
@@ -79,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     started = False
     outs = {1: sys.stdout.buffer, 2: sys.stderr.buffer}
     broken: set[int] = set()
+    problem = ""
     with sock.makefile("rb") as replies:
         for line in replies:
             try:
@@ -110,13 +112,16 @@ def main(argv: list[str] | None = None) -> int:
                 say(f"request {state} on the user's phone; stop: don't retry or try another "
                     f"route (sudo, pkexec, plain systemctl...); tell the user what you wanted to run")
                 return EX_DENIED
+            elif state == "error" and started and rep.get("ran") is not False:
+                problem = f" ({rep.get('message', 'error')})"
+                break        # after the start, an error means the result is unknown
             elif state == "error":
                 status("error")
                 say(rep.get("message", "error"))
                 return int(rep.get("rc", EX_UNAVAILABLE))
     if started:
         status("lost")
-        say("agent-sudo-rootd stopped while the command was running as root: it may still be "
+        say(f"agent-sudo-rootd failed while the command was running as root{problem}: it may still be "
             "running, and its result is unknown (its start is in /var/log/agent-sudo-rootd.log); "
             "tell the user, don't run it again")
         return 1

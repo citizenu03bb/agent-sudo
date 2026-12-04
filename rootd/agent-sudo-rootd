@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
+import fcntl
 import getpass
 import hashlib
 import hmac
@@ -59,8 +60,11 @@ MAX_AGENT = 100
 FRAME_SECONDS = 10                   # the whole request must arrive within this
 MESSAGE_LIMIT = 3800                 # UTF-16 units; Telegram's limit is 4096
 INLINE_STDIN = 1000                  # longer stdin goes into an attached file
+REQUEST_FILE_STDIN = 64 * 1024       # stdin bytes rendered in the request file
 LOG_FIELD_CAP = 2000                 # characters per field, except in "started" records
 REFUSAL_LOG_INTERVAL = 10.0          # seconds between logged refusals per uid
+BACKGROUND_KEEP_DAYS = 90            # background-<rid>.log files untouched this long are deleted
+PROTOCOL = 2                         # 2: output relayed over the socket (1 passed fds)
 CODE_ATTEMPTS = 3
 TOTP_STEP = 30
 ROOT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -96,7 +100,7 @@ class ConfigError(Exception):
 
 def load_config(path: str, allow_non_root: bool) -> dict:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as exc:
         raise ConfigError(f"cannot read config {path}: {exc.strerror}") from exc
     with os.fdopen(fd, encoding="utf-8") as fh:
@@ -132,8 +136,10 @@ def load_config(path: str, allow_non_root: bool) -> dict:
         raise ConfigError(f"{path}: {exc}") from exc
     if not cfg["allowed_uids"]:
         raise ConfigError(f"{path}: allowed_uids is required (the users who may ask)")
-    if min(cfg["timeout"], cfg["max_pending"], cfg["max_connections"], cfg["poll_timeout"]) < 1:
-        raise ConfigError(f"{path}: timeout, max_pending, max_connections and poll_timeout must be positive")
+    if min(cfg["timeout"], cfg["max_pending"], cfg["max_connections"], cfg["poll_timeout"],
+           cfg["background_cap"]) < 1:
+        raise ConfigError(f"{path}: timeout, max_pending, max_connections, poll_timeout and "
+                          f"background_cap must be positive")
     if cfg["totp"] not in ("on", "off"):
         raise ConfigError(f"{path}: totp must be on or off")
     if cfg["totp"] == "on":
@@ -223,8 +229,11 @@ def needs_escape(c: str, multiline: bool) -> bool:
         return not multiline
     if c == " ":
         return False
+    o = ord(c)
     cat = unicodedata.category(c)
-    return cat[0] == "C" or cat in ("Zl", "Zp", "Zs") or ord(c) in INVISIBLE
+    return (cat[0] == "C" or cat in ("Zl", "Zp", "Zs") or o in INVISIBLE
+            or 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF     # variation selectors
+            or c == "⟦")      # so a written-out ⟦U+XXXX⟧ can't pass for an escaped character
 
 
 def visible(s: str, multiline: bool = False) -> str:
@@ -451,6 +460,14 @@ class Daemon:
         self.stopping = False
         self.state_dir = cfg["state_dir"]
         private_dir(self.state_dir)
+        # One daemon per state dir: two would each keep their own record of used codes.
+        self.lock_fd = os.open(os.path.join(self.state_dir, "lock"),
+                               os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self.lock_fd)
+            raise ConfigError(f"another agent-sudo-rootd is using {self.state_dir}") from None
         self.state_file = os.path.join(self.state_dir, "state.json")
         self.state = self._load_state()
 
@@ -460,7 +477,7 @@ class Daemon:
         """Replay protection must not silently reset: a damaged state file stops the daemon."""
         state = {"offset": 0, "last_totp_step": -1}
         try:
-            fd = os.open(self.state_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(self.state_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         except FileNotFoundError:
             return state
         except OSError as exc:
@@ -485,7 +502,7 @@ class Daemon:
     # ------------------------------------------------ log
 
     def log(self, req: Request | None, outcome: str, rc, *, argv=None, cwd="", reason="",
-            agent="", uid="", pid="", detected="") -> None:
+            agent="", uid="", pid="", detected="", sync=False) -> None:
         """One TSV record: time, agent, outcome, rc, cwd, reason, command, backend,
         uid, pid, detected agent, approval, request id, stdin sha256.
         Only "started" records (what root is about to run) keep every field whole."""
@@ -502,14 +519,18 @@ class Daemon:
             fields = [log_cap(f) for f in fields]
         line = "\t".join(log_escape(f) for f in fields) + "\n"
         fd = os.open(self.cfg["log"], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
-                     | os.O_CLOEXEC, 0o600)
+                     | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
         try:
             st = os.fstat(fd)
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
                     or st.st_mode & 0o022):
                 raise OSError(errno.EPERM, f"{self.cfg['log']} must be a regular file owned by "
                                            f"the daemon's user, not writable by others")
-            os.write(fd, line.encode("utf-8", "backslashreplace"))
+            data = line.encode("utf-8", "backslashreplace")
+            while data:
+                data = data[os.write(fd, data):]
+            if sync:
+                os.fsync(fd)
         finally:
             os.close(fd)
 
@@ -668,6 +689,11 @@ class Daemon:
             self.reply(conn, {"status": "error", "rc": EX_USAGE, "message": f"bad request: {exc}"})
             return
         conn.settimeout(60)              # replies and output relay; a stuck client loses output
+        if isinstance(msg, dict) and msg.get("protocol") != PROTOCOL:
+            self.reply(conn, {"status": "error", "rc": EX_UNAVAILABLE, "message":
+                              "this agent-sudo is older than agent-sudo-rootd (it can't receive "
+                              "the command's output): update it, e.g. git pull in its clone"})
+            return
         problem = self._validate(msg)
         if problem:
             self.reply(conn, {"status": "error", "rc": EX_USAGE, "message": problem})
@@ -742,25 +768,38 @@ class Daemon:
             self.pending.pop(req.rid, None)
             self.running[req.rid] = req
         try:
+            # The client must hear "approved" before root acts: if it can't, nothing runs.
+            if not self.reply(conn, {"status": "approved", "id": req.rid, "approval": req.approval}):
+                with self.lock:
+                    req.state, req.gone = "cancelled", True
+                req.noted.wait(30)
+                self.edit(req, "Cancelled: the agent stopped waiting before it ran. Nothing ran.")
+                self.log(req, "cancelled", EX_DENIED)
+                return
             try:
-                self.log(req, "started", "-")    # the audit record exists before root acts
+                self.log(req, "started", "-", sync=True)   # the audit record precedes root's act
             except OSError as exc:
                 print(f"agent-sudo-rootd: cannot write the log: {exc}", file=sys.stderr)
                 req.noted.wait(30)
                 self.edit(req, "Not run: the root log could not be written.")
-                self.reply(conn, {"status": "error", "rc": EX_UNAVAILABLE,
+                self.reply(conn, {"status": "error", "rc": EX_UNAVAILABLE, "ran": False,
                                   "message": "approved, but not run: the root log could not be written"})
                 return
-            self.reply(conn, {"status": "approved", "id": req.rid, "approval": req.approval})
             rc, seconds = self.run(req, conn)
-            self.log(req, "approved", rc)
-            if req.background:
-                self.log(req, "background-output", "-", reason=req.background)
         finally:
             with self.lock:
                 self.running.pop(req.rid, None)
+        # From here on the command has run: no failure may look like "not run".
+        note = ""
+        try:
+            self.log(req, "approved", rc)
+            if req.background:
+                self.log(req, "background-output", "-", reason=req.background)
+        except OSError as exc:
+            print(f"agent-sudo-rootd: cannot write the completion record: {exc}", file=sys.stderr)
+            note = " The completion record could not be written to the root log."
         req.noted.wait(30)
-        self.edit(req, f"Ran: exit {rc} after {seconds:.1f} s.")
+        self.edit(req, f"Ran: exit {rc} after {seconds:.1f} s.{note}")
         self.reply(conn, {"status": "exit", "code": rc})
 
     @staticmethod
@@ -805,7 +844,7 @@ class Daemon:
         return bool(p.poll(0))
 
     def run(self, req: Request, conn: socket.socket) -> tuple[int, float]:
-        """Run as root in the pinned directory; relay output to the client.
+        """Run as root in the pinned directory, feed stdin, relay output to the client.
         If the client goes away, keep draining so the command is not killed by SIGPIPE."""
         env = {"PATH": ROOT_PATH, "LANG": self.cfg["lang"], "HOME": "/root",
                "USER": "root", "LOGNAME": "root", "SHELL": "/bin/sh"}
@@ -814,9 +853,13 @@ class Daemon:
 
         def send(fd: int, data: bytes) -> None:
             nonlocal alive
-            if alive:
-                alive = self.reply(conn, {"status": "out", "fd": fd,
-                                          "data": base64.b64encode(data).decode()})
+            if alive and not self.reply(conn, {"status": "out", "fd": fd,
+                                               "data": base64.b64encode(data).decode()}):
+                alive = False
+                try:     # a frame may be half sent: nothing may follow it on this connection
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
         try:
             # The child changes into the pinned directory before closing other fds.
@@ -828,41 +871,66 @@ class Daemon:
             send(2, f"agent-sudo-rootd: {req.argv[0]}: {exc.strerror}\n".encode())
             return (126 if isinstance(exc, PermissionError) else 127), 0.0
 
-        def feed() -> None:
-            try:
-                if req.stdin:
-                    proc.stdin.write(req.stdin)
-            except OSError:
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-        threading.Thread(target=feed, daemon=True).start()
-
         with self.lock:
             req.pipes = [proc.stdout, proc.stderr]
         sel = selectors.DefaultSelector()
         sel.register(proc.stdout, selectors.EVENT_READ, 1)
         sel.register(proc.stderr, selectors.EVENT_READ, 2)
+        # Stdin goes in from this loop too (no thread to get stuck on a full pipe).
+        todo = memoryview(req.stdin)
+
+        def close_stdin() -> None:
+            if not proc.stdin.closed:
+                try:
+                    sel.unregister(proc.stdin)
+                except (KeyError, ValueError):
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        if todo:
+            os.set_blocking(proc.stdin.fileno(), False)
+            sel.register(proc.stdin, selectors.EVENT_WRITE, 0)
+        else:
+            close_stdin()
         grace = None    # after exit, a background child may hold the pipes: relay 1 s more
-        while sel.get_map():
-            if grace is None and proc.poll() is not None:
+        while True:
+            outputs = any(key.data for key in sel.get_map().values())
+            exited = proc.poll() is not None
+            if exited:
+                close_stdin()      # whoever it was meant for is gone
+            if not outputs and (exited or proc.stdin.closed):
+                break
+            if exited and grace is None:
                 grace = time.monotonic() + 1
             if grace is not None and time.monotonic() > grace:
                 break
             for key, _ in sel.select(0.2):
+                if key.data == 0:
+                    try:
+                        todo = todo[os.write(proc.stdin.fileno(), todo[:65536]):]
+                    except BlockingIOError:
+                        pass
+                    except OSError:              # it closed its stdin
+                        todo = todo[:0]
+                    if not todo:
+                        close_stdin()
+                    continue
                 data = os.read(key.fileobj.fileno(), 65536)
                 if data:
                     send(key.data, data)
                 else:
                     sel.unregister(key.fileobj)
-        left = [key.fileobj for key in sel.get_map().values()]
+        close_stdin()
+        left = [(key.fileobj, key.data) for key in sel.get_map().values() if key.data]
         sel.close()
-        with self.lock:
-            req.pipes = left            # only the ones still open go to a drainer
         if left:
+            left = self._relay_queued(left, send)
+        if left:
+            with self.lock:
+                req.pipes = [f for f, _ in left]   # only the ones still open go to a drainer
             self.hand_off(req)
             send(2, (f"agent-sudo-rootd: the command left processes holding its output; what "
                      f"they write goes to {req.background}\n" if req.background else
@@ -877,6 +945,30 @@ class Daemon:
             rc = 128 - rc
         return rc, time.monotonic() - start
 
+    @staticmethod
+    def _relay_queued(pipes: list, send) -> list:
+        """Relay what is already queued in the pipes (the command's own last output,
+        even if the client was slow), up to 2 s and 16 MiB; return the pipes still open."""
+        deadline, budget, still = time.monotonic() + 2, 16 * 1024 * 1024, []
+        for f, which in pipes:
+            fd = f.fileno()
+            os.set_blocking(fd, False)
+            open_ = True
+            while budget > 0 and time.monotonic() < deadline:
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    break
+                if not data:
+                    open_ = False
+                    break
+                budget -= len(data)
+                send(which, data)
+            os.set_blocking(fd, True)
+            if open_:
+                still.append((f, which))
+        return still
+
     def hand_off(self, req: Request) -> None:
         """Give the command's still-open output pipes to a detached drainer process
         that copies them to background-<rid>.log, so a process the command left
@@ -885,18 +977,19 @@ class Daemon:
         with self.lock:
             if req.handed_off:
                 return
-            req.handed_off = True
             fds = []
             for f in req.pipes:
                 try:
                     fds.append(os.dup(f.fileno()))
                 except (OSError, ValueError):     # closed meanwhile
                     pass
-        if not fds:
-            return
+            if not fds:
+                return                            # not published yet, or done: nothing to hand
+            req.handed_off = True
         log_fd = -1
         try:
             private_dir(self.cfg["background_dir"])
+            self._prune_background()
             path = os.path.join(self.cfg["background_dir"], f"background-{req.rid}.log")
             log_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                              | os.O_CLOEXEC, 0o600)
@@ -913,6 +1006,24 @@ class Daemon:
         finally:
             for fd in fds + ([log_fd] if log_fd >= 0 else []):
                 os.close(fd)
+
+    def _prune_background(self) -> None:
+        """Delete background logs untouched for BACKGROUND_KEEP_DAYS. (Not logrotate: it
+        would unlink a file a drainer is still writing.)"""
+        limit = time.time() - BACKGROUND_KEEP_DAYS * 86400
+        try:
+            names = os.listdir(self.cfg["background_dir"])
+        except OSError:
+            return
+        for name in names:
+            if re.fullmatch(r"background-[0-9a-f]+\.log", name):
+                path = os.path.join(self.cfg["background_dir"], name)
+                try:
+                    st = os.lstat(path)
+                    if stat.S_ISREG(st.st_mode) and st.st_mtime < limit:
+                        os.unlink(path)
+                except OSError:
+                    pass
 
     # ------------------------------------------------ decisions
 
@@ -1008,9 +1119,12 @@ class Daemon:
         if script is not None:
             out += f"Script:\n{block(visible(script, multiline=True))}"
         if req.stdin:
+            shown = req.stdin[:REQUEST_FILE_STDIN].decode("utf-8", "backslashreplace")
+            cut_note = (f"; first {REQUEST_FILE_STDIN // 1024} KiB here, all of it in the stdin file"
+                        if len(req.stdin) > REQUEST_FILE_STDIN else "")
             out += (f"Stdin ({len(req.stdin)} bytes, sha256 {req.stdin_sha}; hidden characters "
-                    f"shown as ⟦U+XXXX⟧, invalid UTF-8 as \\xHH):\n"
-                    f"{block(visible(req.stdin.decode('utf-8', 'backslashreplace'), multiline=True))}")
+                    f"shown as ⟦U+XXXX⟧, invalid UTF-8 as \\xHH{cut_note}):\n"
+                    f"{block(visible(shown, multiline=True))}")
         return out.encode()
 
     def announce(self, req: Request, timeout: int) -> None:
@@ -1021,14 +1135,16 @@ class Daemon:
                 text = req.stdin.decode("utf-8")
             except UnicodeDecodeError:
                 text = None
-            shown = visible(text if text is not None else
-                            req.stdin.decode("utf-8", "backslashreplace"), multiline=True)
-            if text is not None and shown == text and u16(text) <= INLINE_STDIN:
+            clean = text is not None and not any(needs_escape(c, True) for c in text)
+            # Only the preview is rendered: escaping 1 MiB would cost memory for nothing.
+            head = text[:2000] if text is not None else req.stdin[:4000].decode("utf-8", "backslashreplace")
+            shown = visible(head, multiline=True)
+            if clean and u16(text) <= INLINE_STDIN:
                 stdin_note = (f"Stdin ({len(req.stdin)} bytes):", text)
             else:
                 name = f"stdin-{req.rid}.{'txt' if text is not None else 'bin'}"
                 what = ("not UTF-8 text" if text is None else
-                        "has hidden characters, shown as ⟦U+XXXX⟧" if shown != text else "long")
+                        "has hidden characters, shown as ⟦U+XXXX⟧" if not clean else "long")
                 docs.append((name, req.stdin, f"agent-sudo request {req.rid}: exact stdin"))
                 stdin_note = (f"Stdin: {len(req.stdin)} bytes, sha256 {req.stdin_sha}, {what}; "
                               f"the exact bytes are in the attached file {name}. Start:",
@@ -1259,14 +1375,16 @@ def drain_main(args) -> int:
                 sel.unregister(key.fd)
                 os.close(key.fd)
                 continue
-            if written < args.cap:
-                part = data[:args.cap - written]
+            room = args.cap - written
+            part, dropped = data[:room], len(data) > room
+            while part:
                 try:
-                    os.write(args.log_fd, part)
+                    n = os.write(args.log_fd, part)
                 except OSError:
-                    pass
-                written += len(part)
-            if written >= args.cap and not capped:
+                    break                     # disk full: keep reading so the writers don't block
+                written += n
+                part = part[n:]
+            if dropped and not capped:
                 capped = True
                 try:
                     os.write(args.log_fd, f"\n[agent-sudo-rootd: {args.cap} bytes kept; later "
@@ -1290,11 +1408,23 @@ def serve_main(args) -> int:
         if problem:
             print(f"agent-sudo-rootd: {problem}", file=sys.stderr)
             return EX_USAGE
+    ident = None
+
+    def remove_socket():
+        if ident:
+            path = args.socket or cfg["socket"]
+            try:
+                st = os.lstat(path)
+                if (st.st_dev, st.st_ino) == ident:     # only the socket file we made
+                    os.unlink(path)
+            except OSError:
+                pass
     try:
         cfg = load_config(args.config, args.allow_non_root)
         listener, activated, ident = listen(cfg, args.socket)
         daemon = Daemon(cfg, listener, activated)
     except (ConfigError, OSError) as exc:
+        remove_socket()
         print(f"agent-sudo-rootd: {exc}", file=sys.stderr)
         return EX_USAGE
 
@@ -1303,14 +1433,7 @@ def serve_main(args) -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     daemon.serve()
-    if ident:
-        path = args.socket or cfg["socket"]
-        try:
-            st = os.lstat(path)
-            if (st.st_dev, st.st_ino) == ident:     # only the socket file we made
-                os.unlink(path)
-        except OSError:
-            pass
+    remove_socket()
     return 0
 
 
