@@ -94,6 +94,7 @@ class FakeTelegram:
                 return {"id": 1, "is_bot": True, "username": "test_rootd_bot"}
             if method in ("sendMessage", "sendDocument"):
                 self.next_id += 1
+                params["_message_id"] = self.next_id
                 return {"message_id": self.next_id}
         return True
 
@@ -120,13 +121,15 @@ class FakeTelegram:
         return self.wait_call("sendMessage", lambda p: "reply_markup" in p
                               and "inline_keyboard" in p["reply_markup"], skip=skip)
 
-    def press(self, msg, action, user=USER_ID, nonce=None):
+    def press(self, msg, action, user=USER_ID, nonce=None, message_id=None, chat=USER_ID):
         data = next(b["callback_data"] for b in msg["reply_markup"]["inline_keyboard"][0]
                     if b["callback_data"].endswith(":" + action))
         if nonce is not None:
             rid, _, rest = data.partition(":")
             data = f"{rid}:{nonce}:{action}"
-        self.push({"callback_query": {"id": "cq", "from": {"id": user}, "data": data}})
+        where = {"message_id": message_id or msg["_message_id"], "chat": {"id": chat, "type": "private"}}
+        self.push({"callback_query": {"id": "cq", "from": {"id": user}, "data": data,
+                                      "message": where}})
 
     def say(self, text, user=USER_ID, reply_to=None):
         msg = {"message_id": 9000 + self.next_update, "from": {"id": user},
@@ -222,7 +225,7 @@ class TapOnly(RootdTest):
         msg = self.tg.request_message()
         self.assertIn("Reason (unverified): test reason", msg["text"])
         self.assertIn("Agent: Test Agent (detected: ", msg["text"])  # detected = caller's ancestry
-        self.assertIn(f"Directory: {self.work}", msg["text"])
+        self.assertIn(f"Directory: {os.path.realpath(self.work)}", msg["text"])
         self.assertIn("echo OUT$((6*7))", msg["text"])
         self.tg.press(msg, "a")
         rc, out, err = self.finish(p)
@@ -232,7 +235,7 @@ class TapOnly(RootdTest):
         self.tg.wait_call("editMessageText", lambda q: "Ran: exit 3" in q["text"])
         self.assertNotIn("OUT42", self.tg.all_text(), "command output must never reach Telegram")
         row = self.log_rows()[-1]
-        self.assertEqual(len(row), 12)
+        self.assertEqual(len(row), 14)
         self.assertEqual(row[2:4], ["approved", "3"])
         self.assertEqual(row[11], "tap")
 
@@ -298,10 +301,15 @@ class TapOnly(RootdTest):
         rc, out, _ = self.finish(p)
         self.assertEqual((rc, out.strip()), (0, str(len(data))))
 
-    def test_binary_stdin_shows_size_and_hash_only(self):
+    def test_binary_stdin_is_attached_exactly(self):
         p = self.client("true", stdin=b"\x00\x01\xff")
+        doc = self.tg.wait_call("sendDocument")
+        self.assertIn('filename="stdin-', doc["raw"])
+        self.assertIn(".bin", doc["raw"])
         msg = self.tg.request_message()
-        self.assertIn("binary, 3 bytes, sha256", msg["text"])
+        self.assertIn("3 bytes, sha256", msg["text"])
+        self.assertIn("not UTF-8 text", msg["text"])
+        self.assertEqual(msg["reply_to_message_id"], doc["_message_id"])
         self.tg.press(msg, "d")
         self.finish(p)
 
@@ -322,7 +330,7 @@ class TapOnly(RootdTest):
         self.tg.press(self.tg.request_message(), "a")
         self.finish(p)
         rows = self.log_rows()
-        self.assertEqual(len(rows), 1)
+        self.assertEqual([r[2] for r in rows], ["started", "approved"])
         self.assertEqual(rows[0][5], "first\\nsecond\\tthird")
 
     def test_max_pending(self):
@@ -355,6 +363,179 @@ class TapOnly(RootdTest):
         self.assertEqual(rc, 69)
         self.assertIn("cannot reach", err)
 
+    def test_forwarded_or_foreign_button_is_ignored(self):
+        p = self.client("true")
+        msg = self.tg.request_message()
+        self.tg.press(msg, "a", message_id=msg["_message_id"] + 50)     # a forwarded copy
+        self.tg.wait_call("answerCallbackQuery",
+                          lambda q: q.get("text") == "Unknown or finished request.")
+        self.tg.press(msg, "a", chat=USER_ID + 7)                       # another chat
+        self.tg.wait_call("answerCallbackQuery",
+                          lambda q: q.get("text") == "Unknown or finished request.", skip=1)
+        self.assertIsNone(p.poll())
+        self.tg.press(msg, "d")
+        self.assertEqual(self.finish(p)[0], 77)
+
+    def test_hidden_characters_are_shown_and_fields_set_apart(self):
+        p = self.client("sh", "-c", "echo safe‮", "arg​x",
+                        reason="ok\nCommand: harmless", agent="Agent⁦X")
+        msg = self.tg.request_message()
+        text = msg["text"]
+        self.assertIn("echo safe⟦U+202E⟧", text)
+        self.assertIn("$'arg\\u200bx'", text)
+        self.assertIn("Reason (unverified): ok⟦U+000A⟧Command: harmless", text)
+        self.assertIn("Agent⟦U+2066⟧X", text)
+        self.assertNotIn("‮", text)
+        kinds = {e["type"] for e in msg["entities"]}
+        self.assertTrue({"bold", "code", "pre"} <= kinds, kinds)
+        for e in msg["entities"]:            # offsets are UTF-16 and inside the text
+            self.assertLessEqual(e["offset"] + e["length"], rootd.u16(text))
+        self.tg.press(msg, "d")
+        self.finish(p)
+
+    def test_stdin_with_a_carriage_return_is_attached_exactly(self):
+        data = b"echo a\r\necho b\n"
+        p = self.client("sh", stdin=data)
+        doc = self.tg.wait_call("sendDocument")
+        self.assertIn('filename="stdin-', doc["raw"])
+        self.assertIn("echo a\r\necho b\n", doc["raw"])
+        msg = self.tg.request_message()
+        self.assertIn("hidden characters", msg["text"])
+        self.assertIn("echo a⟦U+000D⟧", msg["text"])
+        self.tg.press(msg, "d")
+        self.finish(p)
+
+    def test_long_request_fits_one_message_with_the_full_text_attached(self):
+        script = "echo " + "word " * 1500
+        p = self.client("sh", "-c", script, reason="r" * 1900)
+        doc = self.tg.wait_call("sendDocument")
+        self.assertIn('filename="request-', doc["raw"])
+        self.assertIn("| " + script[:200], doc["raw"])
+        msg = self.tg.request_message()
+        self.assertLess(rootd.u16(msg["text"]), 4096)
+        self.assertIn("full request is in the attached file", msg["text"])
+        self.assertEqual(msg["reply_to_message_id"], doc["_message_id"])
+        self.tg.press(msg, "d")
+        self.finish(p)
+
+    def test_oversized_fields_are_refused(self):
+        rc, _, err = self.finish(self.client("true", reason="r" * 2001))
+        self.assertEqual(rc, 64)
+        self.assertIn("reason is too long", err)
+        rc, _, err = self.finish(self.client("true", agent="a" * 101))
+        self.assertEqual(rc, 64)
+        self.assertNotIn("sendMessage", self.tg.all_text())
+
+    def test_directory_is_pinned_at_request_time(self):
+        p = self.client("touch", "made-here")
+        msg = self.tg.request_message()
+        moved = self.tmp / "moved"
+        self.work.rename(moved)
+        self.work.mkdir()                    # same path, another directory
+        self.tg.press(msg, "a")
+        self.assertEqual(self.finish(p)[0], 0)
+        self.assertTrue((moved / "made-here").exists())
+        self.assertFalse((self.work / "made-here").exists())
+
+    def test_start_record_comes_before_the_command(self):
+        p = self.client("sh", "-c", "exit 4", stdin=b"in\n")
+        self.tg.press(self.tg.request_message(), "a")
+        self.assertEqual(self.finish(p)[0], 4)
+        started, done = self.log_rows()[-2:]
+        self.assertEqual((started[2], started[3], done[2], done[3]), ("started", "-", "approved", "4"))
+        self.assertEqual(started[12], done[12])                        # request id
+        self.assertEqual(started[13], __import__("hashlib").sha256(b"in\n").hexdigest())
+
+    def test_command_finishes_when_the_client_dies_while_it_runs(self):
+        marker = self.tmp / "marker"
+        p = self.client("sh", "-c", f"sleep 1; echo out; touch {marker}")
+        self.tg.press(self.tg.request_message(), "a")
+        deadline = time.monotonic() + 8
+        while not any(r[2] == "started" for r in self.log_rows()):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        p.kill()
+        p.communicate()
+        while not marker.exists():
+            self.assertLess(time.monotonic(), deadline, "the command must not be killed")
+            time.sleep(0.05)
+        self.tg.wait_call("editMessageText", lambda q: "Ran: exit 0" in q["text"])
+        self.assertEqual(self.log_rows()[-1][2:4], ["approved", "0"])
+
+    def test_bytes_after_the_request_cancel_it(self):
+        import base64
+        import socket
+        import struct
+        marker = self.tmp / "marker"
+        body = json.dumps({"argv": ["touch", str(marker)], "cwd": str(self.work), "reason": "r",
+                           "stdin": base64.b64encode(b"").decode()}).encode()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.sock)
+        s.sendall(struct.pack(">I", len(body)) + body)
+        msg = self.tg.request_message()
+        s.sendall(b"x")                      # protocol violation
+        self.tg.wait_call("editMessageText", lambda q: "Cancelled" in q["text"])
+        self.tg.press(msg, "a")
+        self.tg.wait_call("answerCallbackQuery",
+                          lambda q: q.get("text") == "Unknown or finished request.")
+        s.close()
+        self.assertFalse(marker.exists())
+
+    def test_connection_cap(self):
+        import socket
+        self.restart(max_connections=1)
+        hold = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        hold.connect(self.sock)              # sends nothing: holds the only slot
+        time.sleep(0.3)
+        rc, _, err = self.finish(self.client("true"))
+        self.assertEqual(rc, 69)
+        self.assertIn("busy", err)
+        hold.close()
+
+    def test_second_daemon_refuses_a_live_socket(self):
+        cfg = self.tmp / "config"
+        r = subprocess.run([sys.executable, str(DAEMON), "serve", "--config", str(cfg),
+                            "--allow-non-root"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("is in use", r.stderr)
+        self.assertTrue(os.path.exists(self.sock))
+        p = self.client("true")              # the first daemon still answers
+        self.tg.press(self.tg.request_message(), "d")
+        self.assertEqual(self.finish(p)[0], 77)
+
+    def test_unsafe_state_refuses_to_start(self):
+        self.daemon.send_signal(signal.SIGTERM)
+        self.daemon.wait(10)
+        cfg = self.tmp / "config"
+        serve = [sys.executable, str(DAEMON), "serve", "--config", str(cfg), "--allow-non-root"]
+        state = self.tmp / "state"
+        state.chmod(0o755)
+        r = subprocess.run(serve, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("mode 0700", r.stderr)
+        state.chmod(0o700)
+        (state / "state.json").write_text("{not json")
+        r = subprocess.run(serve, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 64)
+        self.assertIn("damaged", r.stderr)
+        (state / "state.json").write_text('{"offset": 0, "last_totp_step": "x"}')
+        r = subprocess.run(serve, capture_output=True, text=True, timeout=15)
+        self.assertIn("damaged", r.stderr)
+        (state / "state.json").unlink()
+        self.start_daemon()
+
+    def test_late_approval_does_not_count(self):
+        req = rootd.Request("r1", ["true"], "/", 0, "/", "r", "a", "a", 1, 1, b"",
+                            time.monotonic() - 1)
+        self.assertTrue(rootd.Daemon._set(None, req, "approved", "tap"))
+        self.assertEqual(req.state, "expired")
+        req = rootd.Request("r2", ["true"], "/", 0, "/", "r", "a", "a", 1, 1, b"",
+                            time.monotonic() + 60)
+        req.gone = True
+        rootd.Daemon._set(None, req, "approved", "tap")
+        self.assertEqual(req.state, "cancelled")
+        self.assertFalse(rootd.Daemon._set(None, req, "approved", "tap"))   # final stays final
+
     def restart(self, **over):
         self.daemon.send_signal(signal.SIGTERM)
         self.daemon.wait(10)
@@ -370,16 +551,17 @@ class WithTotp(RootdTest):
 
     def approve_with(self, msg, *codes, prompt_skip=0):
         self.tg.press(msg, "a")
-        self.tg.wait_call("sendMessage", lambda q: "force_reply" in q.get("reply_markup", {}),
-                          skip=prompt_skip)
+        prompt = self.tg.wait_call("sendMessage", lambda q: "force_reply" in q.get("reply_markup", {}),
+                                   skip=prompt_skip)
         for code in codes:
-            self.tg.say(code)
+            self.tg.say(code, reply_to=prompt["_message_id"])
+        return prompt
 
     def test_tap_alone_is_not_enough(self):
         p = self.client("true", timeout=2)
         msg = self.tg.request_message()
         self.tg.press(msg, "a")
-        self.tg.wait_call("editMessageText", lambda q: "reply with your 6-digit code" in q["text"])
+        self.tg.wait_call("editMessageText", lambda q: "reply to the code prompt with your 6-digit code" in q["text"])
         self.assertEqual(self.finish(p)[0], 77)
 
     def test_correct_code_runs_and_cannot_be_replayed(self):
@@ -413,6 +595,35 @@ class WithTotp(RootdTest):
         self.tg.wait_call("sendMessage", lambda q: "force_reply" in q.get("reply_markup", {}))
         self.tg.say(self.code(), user=USER_ID + 1)
         self.assertEqual(self.finish(p)[0], 77)
+
+
+    def test_code_without_reply_approves_nothing(self):
+        p = self.client("echo", "ran", timeout=20)
+        msg = self.tg.request_message()
+        prompt = self.approve_with(msg)
+        self.tg.say(self.code())                                 # not a reply
+        self.tg.wait_call("sendMessage", lambda q: "approved nothing" in q.get("text", ""))
+        self.assertIsNone(p.poll())
+        self.tg.say(self.code(), reply_to=prompt["_message_id"])
+        rc, out, _ = self.finish(p)
+        self.assertEqual((rc, out), (0, "ran\n"))
+
+    def test_code_for_an_expired_request_never_approves_another(self):
+        marker = self.tmp / "marker"
+        a = self.client("true", timeout=2)
+        msg_a = self.tg.request_message()
+        b = self.client("touch", str(marker), timeout=20)
+        msg_b = self.tg.request_message(skip=1)
+        prompt_a = self.approve_with(msg_a)
+        self.approve_with(msg_b, prompt_skip=1)
+        self.assertEqual(self.finish(a)[0], 77)                  # A expires
+        self.tg.say(self.code(), reply_to=prompt_a["_message_id"])
+        self.tg.wait_call("sendMessage", lambda q: "approved nothing" in q.get("text", ""))
+        time.sleep(0.5)
+        self.assertIsNone(b.poll())
+        self.assertFalse(marker.exists())
+        self.tg.press(msg_b, "d")
+        self.assertEqual(self.finish(b)[0], 77)
 
 
 class AgentSudoBackend(RootdTest):
@@ -510,6 +721,17 @@ class AgentSudoBackend(RootdTest):
         self.assertIn("not installed or not running", err.decode())
         self.assertEqual(self.user_log()[-1][2], "rootd-unavailable")
 
+    def test_outcome_file_tells_approval_from_exit_code(self):
+        out = self.tmp / "outcome"
+        p = self.agent_sudo("sh", "-c", "exit 77", extra_env={"AGENT_SUDO_OUTCOME_FILE": str(out)})
+        self.tg.press(self.tg.request_message(), "a")
+        p.communicate(timeout=15)
+        self.assertEqual((p.returncode, out.read_text()), (77, "approved\n"))
+        p = self.agent_sudo("true", extra_env={"AGENT_SUDO_OUTCOME_FILE": str(out)})
+        self.tg.press(self.tg.request_message(skip=1), "d")
+        p.communicate(timeout=15)
+        self.assertEqual((p.returncode, out.read_text()), (77, "denied\n"))
+
     def test_dry_run_never_contacts_the_daemon(self):
         rec = self.tmp / "dry.jsonl"
         p = self.agent_sudo("true", extra_env={"AGENT_SUDO_DRY_RUN": str(rec)})
@@ -529,28 +751,37 @@ class Setup(unittest.TestCase):
         self.tg.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def setup_proc(self, *extra):
+    def setup_proc(self, *extra, path="/usr/bin:/bin"):
         env = {k: v for k, v in os.environ.items() if k != "SUDO_UID"}
-        env["PATH"] = "/usr/bin:/bin"          # keep qrencode output predictable either way
+        env["PATH"] = path
         return subprocess.Popen(
             [sys.executable, str(DAEMON), "setup", "--config", str(self.cfg), "--allow-non-root",
              "--api-base", self.tg.url, "--wait", "5", *extra],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
 
-    def start_from(self, user=USER_ID):
+    def start_from(self, p, user=USER_ID, text=None):
+        """Read setup's challenge, then send /start CHALLENGE (or text) from user."""
+        for line in p.stdout:
+            if "?start=" in line:
+                challenge = line.split("?start=")[1].split()[0]
+                break
+        else:
+            self.fail("no challenge; stderr: " + p.stderr.read())
         self.tg.push({"message": {"message_id": 1, "from": {"id": user, "first_name": "Test"},
-                                  "chat": {"id": user, "type": "private"}, "text": "/start"}})
+                                  "chat": {"id": user, "type": "private"},
+                                  "text": text or f"/start {challenge}"}})
+        return challenge
 
     def run_until_uri(self, p, answers):
         p.stdin.write(answers)
         p.stdin.flush()
+        self.start_from(p)
         for line in p.stdout:
             if "otpauth://" in line:
                 return line[line.index("otpauth://"):].strip()
         self.fail("no otpauth URI; stderr: " + p.stderr.read())
 
     def test_setup_with_totp_writes_a_working_config(self):
-        self.start_from()
         p = self.setup_proc()
         uri = self.run_until_uri(p, f"{TOKEN}\ny\n")
         secret = uri.split("secret=")[1].split("&")[0]
@@ -570,7 +801,6 @@ class Setup(unittest.TestCase):
         self.tg.wait_call("sendMessage", lambda q: "can reach you" in q["text"])
 
     def test_wrong_totp_code_writes_nothing(self):
-        self.start_from()
         p = self.setup_proc()
         self.run_until_uri(p, f"{TOKEN}\ny\n")
         _, err = p.communicate("000000\n111111\n222222\n", timeout=15)
@@ -579,17 +809,21 @@ class Setup(unittest.TestCase):
         self.assertFalse(self.cfg.exists())
 
     def test_not_confirmed_writes_nothing(self):
-        self.start_from()
         p = self.setup_proc()
-        _, err = p.communicate(f"{TOKEN}\nn\n", timeout=15)
+        p.stdin.write(f"{TOKEN}\nn\n")
+        p.stdin.flush()
+        self.start_from(p)
+        _, err = p.communicate(timeout=15)
         self.assertEqual(p.returncode, 1)
         self.assertIn("not confirmed", err)
         self.assertFalse(self.cfg.exists())
 
     def test_no_totp(self):
-        self.start_from()
         p = self.setup_proc("--no-totp", "--uid", "4321")
-        out, err = p.communicate(f"{TOKEN}\ny\n", timeout=15)
+        p.stdin.write(f"{TOKEN}\ny\n")
+        p.stdin.flush()
+        self.start_from(p)
+        out, err = p.communicate(timeout=15)
         self.assertEqual(p.returncode, 0, out + err)
         cfg = rootd.load_config(str(self.cfg), allow_non_root=True)
         self.assertEqual((cfg["totp"], cfg["allowed_uids"]), ("off", {4321}))
@@ -598,14 +832,39 @@ class Setup(unittest.TestCase):
         p = self.setup_proc("--wait", "1")
         _, err = p.communicate(f"{TOKEN}\n", timeout=15)
         self.assertEqual(p.returncode, 1)
-        self.assertIn("no /start arrived", err)
+        self.assertIn("arrived; run setup again", err)
+
+    def test_start_without_the_challenge_is_ignored(self):
+        p = self.setup_proc("--wait", "2")
+        p.stdin.write(f"{TOKEN}\ny\n")
+        p.stdin.flush()
+        self.start_from(p, user=USER_ID + 1, text="/start")       # an old or foreign /start
+        self.tg.push({"message": {"message_id": 2, "from": {"id": USER_ID + 2},
+                                  "chat": {"id": USER_ID + 2, "type": "private"},
+                                  "text": "/start 00000000"}})
+        _, err = p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("arrived; run setup again", err)
+        self.assertFalse(self.cfg.exists())
+
+    def test_qrencode_gets_the_secret_on_stdin_not_argv(self):
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        fake = bindir / "qrencode"
+        fake.write_text(f"#!/bin/sh\nprintf '%s ' \"$@\" >{self.tmp}/qr-argv\ncat >{self.tmp}/qr-stdin\n")
+        fake.chmod(0o755)
+        p = self.setup_proc(path=f"{bindir}:/usr/bin:/bin")
+        uri = self.run_until_uri(p, f"{TOKEN}\ny\n")
+        p.communicate("000000\n111111\n222222\n", timeout=15)
+        self.assertNotIn("secret=", (self.tmp / "qr-argv").read_text())
+        self.assertEqual((self.tmp / "qr-stdin").read_text(), uri)
 
     def test_bad_token_and_existing_config(self):
         p = self.setup_proc()
         _, err = p.communicate("not a token\n", timeout=15)
         self.assertEqual(p.returncode, 1)
         self.assertIn("does not look like a bot token", err)
-        self.cfg.parent.mkdir(parents=True)
+        self.cfg.parent.mkdir(parents=True, exist_ok=True)
         self.cfg.write_text("keep")
         p = self.setup_proc()
         _, err = p.communicate("", timeout=15)
@@ -635,11 +894,14 @@ class Install(unittest.TestCase):
         self.assertEqual(daemon.stat().st_mode & 0o777, 0o755)
         for unit in ("agent-sudo-rootd.socket", "agent-sudo-rootd.service"):
             self.assertEqual((units / unit).stat().st_mode & 0o777, 0o644)
+        rotate = self.stage / "etc/logrotate.d/agent-sudo-rootd"
+        self.assertIn("/var/log/agent-sudo-rootd.log", rotate.read_text())
         (self.stage / "etc/agent-sudo-rootd").mkdir(parents=True)
         (self.stage / "etc/agent-sudo-rootd/config").write_text("secret")
         r = self.installer("--uninstall-rootd")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(daemon.exists())
+        self.assertFalse(rotate.exists())
         self.assertTrue((self.stage / "etc/agent-sudo-rootd/config").exists())
         r = self.installer("--uninstall-rootd", "--purge")
         self.assertFalse((self.stage / "etc/agent-sudo-rootd").exists())
@@ -708,8 +970,47 @@ class Units(unittest.TestCase):
         self.assertIn("must run as root", r.stderr)
 
     def test_command_display(self):
-        self.assertEqual(rootd.command_display(["apt-get", "install", "a b"]), "apt-get install 'a b'")
-        self.assertIn("script:\necho hi", rootd.command_display(["sh", "-c", "echo hi"]))
+        self.assertEqual(rootd.command_display(["apt-get", "install", "a b"]),
+                         ("apt-get install 'a b'", None))
+        self.assertEqual(rootd.command_display(["sh", "-c", "echo hi", "x", "y z"]),
+                         ("sh -c SCRIPT x 'y z'", "echo hi"))
+        self.assertEqual(rootd.command_display(["/usrsh", "-c", "x"])[1], None)
+        # Hidden characters can't hide: bash $'...' escapes, unambiguous.
+        self.assertEqual(rootd.quote_arg("a\u202eb\nc'\\"), "$'a\\u202eb\\nc\\'\\\\'")
+        self.assertEqual(rootd.visible("x\u200by\nz"), "x⟦U+200B⟧y⟦U+000A⟧z")
+        self.assertEqual(rootd.visible("x\ny\tz", multiline=True), "x\ny\tz")
+        self.assertEqual(rootd.visible("caf\u00e9 \u00a0"), "café ⟦U+00A0⟧")
+
+    def test_log_fields_are_escaped_and_capped(self):
+        self.assertEqual(rootd.log_escape("a\tb\x1b[31m"), "a\\tb\\x1b[31m")
+        long = "x" * 5000
+        capped = rootd.log_cap(long)
+        self.assertLess(len(capped), 2100)
+        self.assertIn("[cut: 5000 characters, sha256 ", capped)
+
+    def test_config_owner_checked_for_root_even_with_test_flag(self):
+        if os.geteuid() == 0:
+            self.skipTest("running as root")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config"
+            path.write_text("bot_token = x\ntelegram_user_id = 1\nallowed_uids = 1\ntotp = off\n")
+            path.chmod(0o600)
+            real = os.geteuid
+            rootd.os.geteuid = lambda: 0
+            try:
+                with self.assertRaises(rootd.ConfigError):
+                    rootd.load_config(str(path), allow_non_root=True)
+            finally:
+                rootd.os.geteuid = real
+
+    def test_config_symlink_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config"
+            path.write_text("bot_token = x\ntelegram_user_id = 1\nallowed_uids = 1\ntotp = off\n")
+            path.chmod(0o600)
+            (Path(d) / "link").symlink_to(path)
+            with self.assertRaises(rootd.ConfigError):
+                rootd.load_config(str(Path(d) / "link"), allow_non_root=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,12 @@
+# agent-sudo-rootd's audit log. The daemon opens it for each record, so a
+# plain rename is safe. Old logs are kept a year.
+/var/log/agent-sudo-rootd.log {
+    monthly
+    maxsize 10M
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 root root
+}

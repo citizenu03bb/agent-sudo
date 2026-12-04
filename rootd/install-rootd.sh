@@ -49,12 +49,33 @@ units=$root/etc/systemd/system
 confdir=$root/etc/agent-sudo-rootd
 statedir=$root/var/lib/agent-sudo-rootd
 daemon=$libexec/agent-sudo-rootd
+logrotate=$root/etc/logrotate.d/agent-sudo-rootd
 sysctl() { [ -n "$root" ] || systemctl "$@"; }
+
+# Root will run the daemon from $daemon and read units and config from these
+# places: no other user may be able to replace any directory on the way.
+# Checks each path as written (links must be root's) and as resolved.
+check_chain() {
+  local p owner mode
+  for p in "$1" "$(realpath -m "$1")"; do
+    while :; do
+      if [ -e "$p" ] || [ -L "$p" ]; then
+        read -r owner mode < <(stat -c '%u %a' "$p")
+        if [ "$owner" != 0 ] || { [ ! -L "$p" ] && (( 8#$mode & 8#022 )); }; then
+          echo "agent-sudo-rootd: $p must be owned by root and not writable by group or others; not installing" >&2
+          return 1
+        fi
+      fi
+      [ "$p" != / ] || break
+      p=$(dirname "$p")
+    done
+  done
+}
 
 if [ "$mode" = uninstall ]; then
   sysctl disable --now agent-sudo-rootd.socket 2>/dev/null || true
   sysctl stop agent-sudo-rootd.service 2>/dev/null || true
-  rm -f "$units/agent-sudo-rootd.socket" "$units/agent-sudo-rootd.service" "$daemon"
+  rm -f "$units/agent-sudo-rootd.socket" "$units/agent-sudo-rootd.service" "$daemon" "$logrotate"
   sysctl daemon-reload
   echo "Removed the agent-sudo-rootd units and $daemon."
   if [ "$purge" = 1 ]; then
@@ -71,10 +92,16 @@ if [ -z "$root" ] && [ ! -x /usr/bin/python3 ]; then
   echo 'agent-sudo-rootd needs /usr/bin/python3 (3.9 or later).' >&2
   exit 1
 fi
+if [ -z "$root" ]; then
+  for d in "$libexec" "$units" "$confdir" "$(dirname "$logrotate")"; do check_chain "$d" || exit 1; done
+fi
 umask 022
 install -d -m 0755 "$libexec" "$units"
 install -m 0755 "$here/agent-sudo-rootd" "$daemon"
 install -m 0644 "$here/agent-sudo-rootd.socket" "$here/agent-sudo-rootd.service" "$units/"
+if [ -d "$(dirname "$logrotate")" ] || [ -n "$root" ]; then
+  install -D -m 0644 "$here/agent-sudo-rootd.logrotate" "$logrotate"
+fi
 echo "Installed $daemon (sha256 $(sha256sum "$daemon" | cut -c1-16)) and the units in $units."
 sysctl daemon-reload
 

@@ -36,8 +36,8 @@ cannot reach a local socket.
 agent ─▶ agent-sudo (client, user) ─unix socket─▶ agent-sudo-rootd (root, system service)
                                                      ├─▶ Telegram bot ▶ phone: request + [Approve] [Deny]
                                                      │                        (+ TOTP code reply)
-                                                     └─▶ runs the command as root, stdout/stderr straight
-                                                         to the client's fds, logs to a root-owned log
+                                                     └─▶ runs the command as root, relays its stdout/stderr
+                                                         to the client, logs to a root-owned log
 ```
 
 ### Why a root daemon
@@ -69,13 +69,17 @@ agent ─▶ agent-sudo (client, user) ─unix socket─▶ agent-sudo-rootd (ro
 
 ### Protocol (client ↔ daemon)
 
-One JSON request per connection, plus file descriptors:
+One length-prefixed JSON request per connection, which must arrive whole
+within 10 s; after it the client sends nothing (any further byte cancels):
 
 - request: `argv`, `cwd`, `reason`, `agent` (claimed), captured `stdin`
   (base64, the same 10 s capture agent-sudo already does), `timeout`;
-- the client's stdout and stderr fds passed with `SCM_RIGHTS`, so the
-  command's output reaches the agent directly, as with sudo;
-- replies: `pending` → `approved` | `denied` | `expired` → `exit <code>`.
+- replies, one JSON line each: `pending` → `approved` | `denied` | `expired`
+  | `cancelled`, then `out` chunks (`fd` 1 or 2, base64 data) → `exit <code>`.
+
+File descriptors were passed with `SCM_RIGHTS` until the Codex review: a
+client could hand root a socket or device as stdout, which the approval never
+showed. The daemon now owns the pipes and relays the output.
 
 The daemon also derives the agent from the peer pid's process ancestry (the
 same detection as the client) and shows both names when they differ. Both are
@@ -102,20 +106,27 @@ the daemon and never passes through the agent, its model, or the client.
 
 ### Execution
 
-- The daemon forks, sets the requested cwd and a reset environment
+- The daemon opens the requested cwd when the request arrives and shows the
+  resolved path; the command runs in that very directory (`/proc/self/fd/N`),
+  whatever happens to the path meanwhile. It sets a reset environment
   (`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
-  `LANG`, `HOME=/root`), writes the captured stdin into a pipe, and execs
-  argv with the passed stdout and stderr.
-- If the client disconnects before approval, the request is cancelled and the
-  phone message updated. Once the command has started it runs to the end, and
-  its exit code is logged.
+  `LANG`, `HOME=/root`), writes the captured stdin into a pipe, and relays
+  stdout and stderr to the client.
+- If the client disconnects before approval, or before an approved command
+  starts, the request is cancelled and the phone message updated. Once the
+  command has started it runs to the end even if the client leaves (the
+  daemon keeps draining its output), and its exit code is logged.
 - At most a few pending requests at once (default 3); more are refused with 69.
 
 ### Logging
 
 - Root-owned `/var/log/agent-sudo-rootd.log`, in the same TSV format as the
-  client log, plus peer uid/pid, detected agent and approval method. Agents
-  cannot edit it, unlike the user's `log.tsv`.
+  client log, plus peer uid/pid, detected agent, approval method, request id
+  and stdin sha256. A `started` record is written before an approved command
+  runs (if it can't be written, nothing runs) and keeps every field whole;
+  other records cap each field at 2000 characters, and refusals are logged at
+  most once per 10 s per uid. Agents cannot edit it, unlike the user's
+  `log.tsv`. logrotate rotates it.
 - The client still writes its usual `log.tsv` line with `backend=telegram`.
 
 ### Client: `telegram` backend in `agent-sudo`
@@ -139,7 +150,9 @@ the daemon and never passes through the agent, its model, or the client.
 `agent-sudo-rootd setup` (run with sudo, interactive):
 
 1. ask for the bot token (from BotFather);
-2. ask the user to send `/start` to the bot, then record that user id;
+2. print a fresh challenge as a `t.me/<bot>?start=CODE` link; only a
+   private `/start CODE` message counts, so an older or foreign `/start` can't
+   be picked; record that sender's user id after the user confirms it;
 3. generate the TOTP secret and print an `otpauth://` URI (as a QR code with
    `qrencode` when installed);
 4. write the config, install the units, and enable the socket.
@@ -314,3 +327,42 @@ socket is enabled and the service starts on demand.
 | Antigravity | to do: needs an interactive session (headless `agy -p` denies every tool) |
 | Codex, sandboxed | blocked as expected: inside `codex sandbox` (`NoNewPrivs 1`), `connect()` to the socket fails with EPERM, also with `sandbox_workspace_write.network_access=true`. Codex must escalate the `agent-sudo` call, as the skill already says. Escalated run: to do |
 | `NoNewPrivileges` systemd user service (`systemd-run --user -p NoNewPrivileges=yes`, standing in for the nanobot gateway) | OK: `NoNewPrivs 1` in the service, request 82de5a83 approved with TOTP, `id -u` printed `0`, exit 0. The nanobot broker tool itself is still to do (broker repository) |
+
+## Codex review fixes (2026-12-04)
+
+A Codex review of phases 1-5 found 23 issues; all are fixed, with tests:
+
+- **Approval integrity.** A code counts only as a reply to its own request's
+  message or code prompt (no guessing when one request waits). Button taps
+  must come from the original message in the private chat, so a forwarded
+  copy does nothing. Every final state is set in one place under one lock;
+  an approval that lands after the deadline or after the client left counts
+  as expired or cancelled, and the client is checked again just before the
+  command starts.
+- **What the phone shows is what runs.** Untrusted fields are set apart with
+  Telegram entities (no parse mode), hidden and layout-changing characters
+  are shown as `⟦U+XXXX⟧` (bash `$'...'` in argv), stdin that isn't plain
+  short text is attached with its exact bytes, and an over-long request is
+  cut with marks and attached in full. The directory is pinned at arrival.
+  Reason, agent and argv have size limits.
+- **No client file descriptors in root.** Output is relayed over the socket.
+- **Root-side paths.** Config, state and log are opened without following
+  links and checked (`fstat`); the state dir must be private; temp files are
+  exclusive; the installer and `self_check` verify every directory up to `/`;
+  `--allow-non-root` never relaxes config ownership for euid 0; a live socket
+  is never unlinked, and an activation fd must be a listening unix socket.
+- **Replay state fails closed.** A damaged state file stops the daemon; a code
+  whose use can't be saved denies the request.
+- **DoS.** Peer uid is checked before a thread is spent; at most
+  `max_connections` (16) connections at once; a request must arrive within
+  10 s in total; accept survives fd exhaustion.
+- **Setup.** A fresh `/start CODE` challenge; the TOTP URI goes to `qrencode`
+  on stdin, not argv; the config is written through an exclusive temp file.
+- **Callers.** `AGENT_SUDO_OUTCOME_FILE` gives programs the outcome word apart
+  from the exit code (an approved command may exit 77). The nanobot broker
+  maps outcomes, keeps output bounded and decodes it leniently, and on its
+  own timeout sends SIGTERM and reports an approved command as possibly
+  still running (`interrupted-running`).
+- Not changed: refusing to run code from user-writable folders is policy, not
+  authentication; the README says so. When away detection can't tell, `auto`
+  assumes the desktop, as documented.

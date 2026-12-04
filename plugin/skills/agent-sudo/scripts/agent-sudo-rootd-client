@@ -2,14 +2,14 @@
 """Client for agent-sudo-rootd: send one root request, relay its outcome.
 
 Used by agent-sudo's `telegram` backend. Connects to the daemon's unix socket,
-sends argv, cwd, reason, agent name and stdin, and passes its own stdout and
-stderr so the approved command writes straight to them. The user approves on
-their phone; nothing here can approve.
+sends argv, cwd, reason, agent name and stdin, then writes the approved
+command's output, which the daemon relays, to its own stdout and stderr. The
+user approves on their phone; nothing here can approve.
 
 Exit codes: 77 denied, expired or cancelled; 69 the daemon can't be reached or
 refused to ask; 64 usage; otherwise the command's own exit code.
 --status-file gets one line per step: pending, approved, then the outcome
-(denied, expired, cancelled, error, exit).
+(denied, expired, cancelled, error, exit, lost).
 
 Python 3.9+ standard library only.
 """
@@ -70,14 +70,15 @@ def main(argv: list[str] | None = None) -> int:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.connect(args.socket)
-        sent = socket.send_fds(sock, [msg], [sys.stdout.fileno(), sys.stderr.fileno()])
-        sock.sendall(msg[sent:])
+        sock.sendall(msg)
     except OSError as exc:
         status("error")
         say(f"cannot reach agent-sudo-rootd at {args.socket} ({exc.strerror or exc}); "
             f"the phone approval service is not installed or not running")
         return EX_UNAVAILABLE
     started = False
+    outs = {1: sys.stdout.buffer, 2: sys.stderr.buffer}
+    broken: set[int] = set()
     with sock.makefile("rb") as replies:
         for line in replies:
             try:
@@ -92,6 +93,15 @@ def main(argv: list[str] | None = None) -> int:
             elif state == "approved":
                 started = True
                 status("approved")
+            elif state == "out" and rep.get("fd") in outs:
+                fd = rep["fd"]
+                if fd in broken:
+                    continue
+                try:
+                    outs[fd].write(base64.b64decode(rep.get("data", "")))
+                    outs[fd].flush()
+                except (OSError, ValueError):
+                    broken.add(fd)   # our reader left; the command still runs to the end
             elif state == "exit":
                 status("exit")
                 return int(rep.get("code", 1))
@@ -104,10 +114,15 @@ def main(argv: list[str] | None = None) -> int:
                 status("error")
                 say(rep.get("message", "error"))
                 return int(rep.get("rc", EX_UNAVAILABLE))
+    if started:
+        status("lost")
+        say("agent-sudo-rootd stopped while the command was running as root: it may still be "
+            "running, and its result is unknown (its start is in /var/log/agent-sudo-rootd.log); "
+            "tell the user, don't run it again")
+        return 1
     status("error")
-    say("agent-sudo-rootd closed the connection"
-        + (" while the command was running; its result is in the root log" if started else ""))
-    return 1 if started else EX_UNAVAILABLE
+    say("agent-sudo-rootd closed the connection")
+    return EX_UNAVAILABLE
 
 
 if __name__ == "__main__":

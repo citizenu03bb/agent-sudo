@@ -46,7 +46,9 @@ Confirm: AGENT_SUDO_CONFIRM=auth|always, or `confirm = ...` there. auth
          cannot be weakened by AGENT_SUDO_CONFIRM=auth.
 Exit codes: 77 denied or timed out · 69 no way to ask the user · 64 usage
             otherwise the command's own exit code.
-Log: ~/.local/state/agent-sudo/log.tsv
+Log: ~/.local/state/agent-sudo/log.tsv. With AGENT_SUDO_OUTCOME_FILE=FILE, the
+     outcome word logged (approved, cached, denied, expired, ...) is also
+     written to FILE, so a program can tell it apart from the exit code.
 EOF
   exit $EX_USAGE
 }
@@ -126,6 +128,9 @@ log() {
     done
     printf '\n'
   } 2>/dev/null >>"$state_dir/log.tsv"
+  # For a calling program: the outcome apart from the exit code, which the
+  # command itself may choose (an approved command can exit 77 too).
+  [ -z "${AGENT_SUDO_OUTCOME_FILE:-}" ] || printf '%s\n' "$1" 2>/dev/null >"$AGENT_SUDO_OUTCOME_FILE"
 }
 
 config_get() {  # $1 = key, $2 = default
@@ -314,8 +319,8 @@ PY
   esac
 fi
 
-# The phone shows the whole request; the daemon runs it with our stdout and
-# stderr. The client is a child so a signal to us cancels the pending request.
+# The phone shows the whole request; the daemon runs it and relays its output.
+# The client is a child so a signal to us cancels the pending request.
 run_telegram() {
   local cpid outcome extra=() interrupted=0
   [ "$timeout_set" = 1 ] || timeout=300
@@ -328,12 +333,18 @@ run_telegram() {
   while kill -0 "$cpid" 2>/dev/null; do wait "$cpid"; rc=$?; done
   trap - TERM INT HUP
   outcome=$(tail -n1 "$status")
-  [ "$interrupted" = 0 ] || outcome=interrupted
+  if [ "$interrupted" = 1 ]; then
+    case $outcome in
+      exit) ;;                                    # it had finished anyway
+      approved) outcome='interrupted-running' ;;  # it runs on, unwatched
+      *) outcome=interrupted ;;                   # the daemon cancels the request
+    esac
+  fi
   case $outcome in
     exit)                     log approved "$rc" ;;
     denied|expired|cancelled) log "$outcome" - ;;
-    interrupted)              log interrupted "$rc" ;;
-    pending|approved)         log rootd-lost "$rc" ;;   # daemon went away mid-request
+    interrupted|interrupted-running) log "$outcome" "$rc" ;;
+    pending|approved|lost)    log rootd-lost "$rc" ;;   # daemon went away mid-request
     *)                        log rootd-unavailable "$rc" ;;
   esac
   exit "$rc"
