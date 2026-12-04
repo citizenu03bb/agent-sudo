@@ -282,8 +282,8 @@ socket is enabled and the service starts on demand.
 | Agent / setting | Result |
 |---|---|
 | Claude Code, local desktop session, `AGENT_SUDO_BACKEND=telegram` | OK: request 5049b828, Approve + TOTP, `id -u` printed `0`, exit 0; `log.tsv` row `approved 0 … telegram`; root log created 0600 |
-| Claude Code over Remote Control | to do |
-| ssh session | to do |
-| Antigravity | to do |
-| Codex, sandboxed and escalated | to do |
-| `NoNewPrivileges` systemd user service (nanobot broker) | to do |
+| Claude Code over Remote Control | not run separately: the session runs on the desktop with the same environment as the row above, so with an explicit `telegram` backend nothing differs. What Remote Control does need is the backend picked without the user setting it (phase 5) |
+| ssh session | not run: no sshd on this desktop. Covered in part by the hermetic test without a display |
+| Antigravity | to do: needs an interactive session (headless `agy -p` denies every tool) |
+| Codex, sandboxed | blocked as expected: inside `codex sandbox` (`NoNewPrivs 1`), `connect()` to the socket fails with EPERM, also with `sandbox_workspace_write.network_access=true`. Codex must escalate the `agent-sudo` call, as the skill already says. Escalated run: to do |
+| `NoNewPrivileges` systemd user service (`systemd-run --user -p NoNewPrivileges=yes`, standing in for the nanobot gateway) | OK: `NoNewPrivs 1` in the service, request 82de5a83 approved with TOTP, `id -u` printed `0`, exit 0. The nanobot broker tool itself is still to do (broker repository) |
