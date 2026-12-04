@@ -63,7 +63,7 @@ The plugin bundles the skill and scripts; it does not install a global executabl
 
 The skill instructs agents to route privileged actions through the wrapper, include their justification, and stop after a refusal. It cannot enforce those instructions against a hostile agent.
 
-### Phone approval (optional)
+### Phone approval (optional, beta)
 
 For agents you drive while away from the screen (Claude Code over Remote Control, an agent reached over ssh, a chat-driven agent running as a `NoNewPrivileges` service), the `telegram` backend sends each request to your phone instead of a desktop dialog. A small root service, `agent-sudo-rootd`, holds the bot and runs the command once you approve. Requires systemd, Python 3.9+ at `/usr/bin/python3`, a Telegram account, and an authenticator app (TOTP) unless you turn that off.
 
@@ -103,8 +103,8 @@ Chosen by, in order: `AGENT_SUDO_BACKEND`, then `backend = ...` in the same conf
 | `sudo` | your sudo login. While it's fresh, nothing to type; when it has expired, agent-sudo's password dialog (`sudo -A`). A successful run renews it, as in a terminal. |
 | `pkexec` | our request review, followed by the desktop's polkit authentication |
 | `run0` | our request review every time, followed by polkit authentication via systemd if needed; remembered authentication does not skip review |
-| `telegram` | the request goes to your phone through `agent-sudo-rootd` and runs after you approve there (Approve, then a TOTP code by default). Needs no display and works inside `no_new_privs` sandboxes. Every request is reviewed; it waits up to 5 minutes. Optional, installed separately: see [Phone approval](#phone-approval-optional) |
-| `auto` | `telegram` if [phone approval](#phone-approval-optional) is installed and you seem away from the desktop (see below). Otherwise, inside a `no_new_privs` sandbox: run0 if the system bus is reachable, else refuse with a hint to re-run outside the sandbox. Else sudo if you're in the `sudo`, `wheel` or `admin` group, else pkexec if a polkit agent is running, else sudo |
+| `telegram` | the request goes to your phone through `agent-sudo-rootd` and runs after you approve there (Approve, then a TOTP code by default). Needs no display and works inside `no_new_privs` sandboxes. Every request is reviewed; it waits up to 5 minutes. Optional, installed separately: see [Phone approval](#phone-approval-optional-beta) |
+| `auto` | `telegram` if [phone approval](#phone-approval-optional-beta) is installed and you seem away from the desktop (see below). Otherwise, inside a `no_new_privs` sandbox: run0 if the system bus is reachable, else refuse with a hint to re-run outside the sandbox. Else sudo if you're in the `sudo`, `wheel` or `admin` group, else pkexec if a polkit agent is running, else sudo |
 
 With phone approval installed, `auto` sends a request to your phone instead of the desktop when the desktop prompt would reach no one: there is no graphical session (ssh, a service), the agent is sandboxed with no way to the desktop, your screen is locked (`loginctl` LockedHint), or you have been idle for `away_idle` seconds (default 300; idle time is read from GNOME, so other desktops rely on the lock). agent-sudo says so on stderr. When these checks can't tell (no `loginctl` answer and no idle time), `auto` assumes you're at the desktop and uses the desktop backends. Set `away_idle = 0` to ignore idle time, or `away = desktop` to never pick the phone automatically. An explicit `backend` always wins.
 

@@ -369,7 +369,7 @@ A Codex review of phases 1-5 found 23 issues; all are fixed, with tests:
   maps outcomes, keeps output bounded and decodes it leniently, and on its
   own timeout sends SIGTERM and reports an approved command as possibly
   still running (`interrupted-running`).
-- **Leftover output** (after the review, Pat's choice): output pipes still
+- **Leftover output** (added after the review): output pipes still
   held 1 s after the command exits, or held by a running command when the
   daemon stops, go to a detached `drain` process (the daemon's own file,
   `pass_fds`, own session; KillMode=process keeps it across restarts). It
