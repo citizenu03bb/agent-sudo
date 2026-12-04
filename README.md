@@ -63,6 +63,26 @@ The plugin bundles the skill and scripts; it does not install a global executabl
 
 The skill instructs agents to route privileged actions through the wrapper, include their justification, and stop after a refusal. It cannot enforce those instructions against a hostile agent.
 
+### Phone approval (optional)
+
+For agents you drive while away from the screen (Claude Code over Remote Control, an agent reached over ssh, a chat-driven agent running as a `NoNewPrivileges` service), the `telegram` backend sends each request to your phone instead of a desktop dialog. A small root service, `agent-sudo-rootd`, holds the bot and runs the command once you approve. Requires systemd, Python 3.9+ at `/usr/bin/python3`, a Telegram account, and an authenticator app (TOTP) unless you turn that off.
+
+1. In Telegram, create a new bot with [@BotFather](https://t.me/BotFather) and copy its token. Use a bot for this alone: only one program can read a bot's messages.
+2. From your clone, as root:
+
+   ```bash
+   sudo ./install.sh --rootd
+   ```
+
+   This copies the daemon to `/usr/local/libexec/agent-sudo-rootd` (a root-owned copy, so changes to your clone don't reach root until you re-run it) and the units to `/etc/systemd/system`. It then runs `agent-sudo-rootd setup`: you paste the token, send `/start` to the bot, confirm it was you, and add the TOTP secret to your authenticator app (a QR code if `qrencode` is installed), checking one code. The config goes to `/etc/agent-sudo-rootd/config` (root, 0600). Finally it enables `agent-sudo-rootd.socket`; the service starts on demand and exits after a minute without requests.
+3. Choose the backend for your agents, per shell with `AGENT_SUDO_BACKEND=telegram`, or for good with `backend = telegram` in `~/.config/agent-sudo/config`.
+
+Each request arrives with the agent, the reason (marked unverified), the directory, the exact command and its stdin (long stdin as an attached file). Tap Approve, then reply with the 6-digit code; Deny, or no answer within 5 minutes, refuses it. Command output goes to the agent, never to Telegram. Every request is also logged to `/var/log/agent-sudo-rootd.log`, which agents can't edit.
+
+`sudo agent-sudo-rootd check --send-test` (from `/usr/local/libexec`) validates the config and sends a test message. Re-run `sudo ./install.sh --rootd` after `git pull` to upgrade. `sudo ./install.sh --uninstall-rootd` removes the service; add `--purge` to delete the config (bot token, TOTP secret) too. The log is kept.
+
+Agents must wait for you: the skill tells them to give the call a tool timeout of at least 6 minutes. Codex's own sandbox may block the socket; it then needs escalation as for the other backends.
+
 ## Consent
 
 Set with `confirm = ...` in `~/.config/agent-sudo/config` (then `/etc/xdg/agent-sudo/config`). `AGENT_SUDO_CONFIRM` may request `always`, but cannot downgrade an effective configured `always` to `auth`. This is a configuration safeguard, not an isolation boundary: the same user can still modify their config or XDG search paths.
@@ -83,7 +103,7 @@ Chosen by, in order: `AGENT_SUDO_BACKEND`, then `backend = ...` in the same conf
 | `sudo` | your sudo login. While it's fresh, nothing to type; when it has expired, agent-sudo's password dialog (`sudo -A`). A successful run renews it, as in a terminal. |
 | `pkexec` | our request review, followed by the desktop's polkit authentication |
 | `run0` | our request review every time, followed by polkit authentication via systemd if needed; remembered authentication does not skip review |
-| `telegram` | in development: the request goes to your phone through `agent-sudo-rootd`, a root service in `rootd/`, and runs after you approve there (Approve, then a TOTP code by default). Needs no display and works inside `no_new_privs` sandboxes. Every request is reviewed; it waits up to 5 minutes. There is no installer yet: see [docs/telegram-backend-plan.md](docs/telegram-backend-plan.md) |
+| `telegram` | the request goes to your phone through `agent-sudo-rootd` and runs after you approve there (Approve, then a TOTP code by default). Needs no display and works inside `no_new_privs` sandboxes. Every request is reviewed; it waits up to 5 minutes. Optional, installed separately: see [Phone approval](#phone-approval-optional). `auto` never picks it |
 | `auto` | inside a `no_new_privs` sandbox: run0 if the system bus is reachable, otherwise refuse with a hint to re-run outside the sandbox. Else sudo if you're in the `sudo`, `wheel` or `admin` group, else pkexec if a polkit agent is running, else sudo |
 
 How long a login is remembered is sudo's or polkit's setting, not agent-sudo's: `timestamp_timeout` and `timestamp_type` in sudoers (with `timestamp_type=global`, one login covers every terminal and agent), and the polkit action's `auth_admin_keep` for run0.
@@ -107,6 +127,10 @@ agent-sudo gives agents a way to authenticate and leaves a record. It is not a b
 
 The password goes from zenity straight to sudo, or into polkit's own prompt; agent-sudo never stores or sees it. The reason line is written by the agent and labelled as unverified. Commands that run files the agent can edit (`make install`, `./setup.sh`) execute agent-written code even when the command itself looks harmless.
 
+An approved command runs as root, so files it creates are `root:root`, mode 0644. In your own folders you then need root to edit them. The skill tells agents to write in your folders with their normal tools, and when root must place a file that should stay yours, to put `install -o NAME -g NAME` or `chown` in the same approved command so you see it.
+
+With the `telegram` backend, your phone replaces the password. `agent-sudo-rootd` accepts requests only from the uids in its config (checked by the kernel, not claimed), and only a tap from your Telegram account, followed by a current TOTP code, approves one. Each button is bound to its request with a one-time nonce, and a code is never accepted twice. Anyone with your unlocked Telegram account and your authenticator could approve root commands; with `totp = off`, your Telegram account alone could. The bot token and TOTP secret live in the root-only config; never type your sudo password into Telegram. The daemon runs from a root-owned copy and refuses to start if its file, directory or config can be changed by anyone else.
+
 Root doesn't only come through sudo. On a desktop, plain `systemctl restart`, `pkcon install`, `snap install`, `nmcli` and similar commands escalate through polkit, and the desktop's password prompt then can't say which agent asked. The skill tells agents to route these through agent-sudo too.
 
 ## Known gap
@@ -121,7 +145,7 @@ A command guard that intercepts the agent's shell commands closes this gap. It s
 
 ## Layout
 
-`plugin/` is the installable part: the skill (`plugin/skills/agent-sudo/`, with the wrapper and dialog in `scripts/`), the Claude plugin manifest and icon, and a short README used as the directory listing. Everything else (tests, the benchmark in `evals/`, `install.sh`) is for development and isn't installed by `npx skills add` or the Claude plugin.
+`plugin/` is the installable part: the skill (`plugin/skills/agent-sudo/`, with the wrapper, dialog and `agent-sudo-rootd-client` in `scripts/`), the Claude plugin manifest and icon, and a short README used as the directory listing. `rootd/` holds the optional root service (`agent-sudo-rootd`, its systemd units and `install-rootd.sh`), installed only by `sudo ./install.sh --rootd`. Everything else (tests, the benchmark in `evals/`, `install.sh`) is for development and isn't installed by `npx skills add` or the Claude plugin.
 
 ## Tests
 
@@ -132,6 +156,12 @@ tests/run.sh
 ```
 
 Fake `zenity`, `sudo`, `pkexec`, `run0`, `pkcheck` and `id` (`tests/fakebin`) stand in for the real ones, so the tests never run anything as root or show a real prompt. They cover fresh and expired logins, both `confirm` settings, wrong passwords, failed reviews, polkit review before execution, stdin preservation and reuse of approval on pkexec-to-sudo fallback. They use throwaway XDG directories and leave your log and config alone.
+
+Phone approval (`agent-sudo-rootd`, the `telegram` backend, setup and the staged installer), against a fake Telegram Bot API on 127.0.0.1, running as your own user:
+
+```bash
+python3 tests/rootd.py
+```
 
 Real Zenity layout checks (requires Xvfb and xwininfo; no password or root command):
 

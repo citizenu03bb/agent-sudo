@@ -1,9 +1,8 @@
 # Plan: approving root requests from a phone (`telegram` backend + `agent-sudo-rootd`)
 
-Status: phases 1 and 2 done (2026-12-04): `rootd/agent-sudo-rootd`, the
-`telegram` backend in `scripts/agent-sudo` with its client
-`scripts/agent-sudo-rootd-client`, tests in `tests/rootd.py`. Not installable
-yet (phase 3).
+Status: phases 1 to 3 done (2026-12-04), except phase 3's check on a clean
+VM: the installer is tested in a staging directory only. Next: phase 4, the
+first real install and live checks on the desktop.
 
 ## Problem
 
@@ -170,6 +169,33 @@ Uninstall removes the units, the copy and `/etc/agent-sudo-rootd/`.
   Whether it also blocks a connect to `/run/agent-sudo-rootd.sock` is checked
   in phase 4. If it does, the documented path stays "request escalation".
 
+## Phase 3 notes
+
+- `agent-sudo-rootd setup` (root): asks for the bot token (hidden when typed
+  in a terminal), checks it with `getMe`, waits for `/start` from the phone
+  and asks the user to confirm the sender, takes the requesting uid from
+  `SUDO_UID` (or `--uid`), generates a 160-bit TOTP secret, prints the
+  `otpauth://` URI (and a QR code with `qrencode`), and writes the config only
+  after one correct code. `--no-totp` turns TOTP off. An existing config is
+  only replaced with `--force`. When done it sends a confirmation to the
+  phone.
+- `agent-sudo-rootd check [--send-test]` validates the config and reaches the
+  bot.
+- Units: `agent-sudo-rootd.socket` (`/run/agent-sudo-rootd.sock`, mode 0666;
+  access is checked per peer) and `agent-sudo-rootd.service`
+  (`/usr/bin/python3 -I`, `KillMode=process` so stopping or upgrading the
+  daemon doesn't kill an approved command still running, no sandboxing because
+  approved commands need full root). Both pass `systemd-analyze verify`.
+- `sudo ./install.sh --rootd` hands over to `rootd/install-rootd.sh`: root-owned
+  copies (never links into the clone), daemon-reload, setup if there is no
+  config, `check`, enable the socket, `try-restart` the service so an upgrade
+  takes effect. `--uninstall-rootd [--purge]` removes it; the log is always
+  kept. `--root DIR` stages into a directory for tests. As root it never runs
+  git in the user's clone, because a user's git config can run commands.
+- Tests: 41 in `tests/rootd.py` (setup with and without TOTP, wrong code,
+  unconfirmed sender, missing `/start`, bad token, existing config, staged
+  install and purge, needs root, units verify). Python 3.9 and 3.14.
+
 ## File ownership (all backends)
 
 Approved commands run as root with umask 022: from `agent-sudo` through
@@ -184,7 +210,7 @@ longer edit it without root.
   `install -o NAME -g NAME -m 644 SRC DEST`, or `chown NAME:NAME …` in the
   same `sh -c` script, with the user's name written out (`$USER` is `root`
   inside the command).
-- README (phase 3): the same rule, in the Security model section.
+- README (done in phase 3): the same rule, in the Security model section.
 - Rejected: a "run as the requesting user" mode. It gives no root, which is
   the only reason to call agent-sudo; the agent's own tools already run as
   that user.

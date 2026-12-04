@@ -27,7 +27,7 @@ DAEMON = ROOT / "rootd" / "agent-sudo-rootd"
 SCRIPTS = ROOT / "plugin" / "skills" / "agent-sudo" / "scripts"
 CLIENT = SCRIPTS / "agent-sudo-rootd-client"
 USER_ID = 4242
-TOKEN = "123:test-token"
+TOKEN = "123456:" + "A" * 35
 SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"   # RFC 6238 test key "12345678901234567890"
 
 loader = importlib.machinery.SourceFileLoader("rootd", str(DAEMON))
@@ -69,7 +69,10 @@ class FakeTelegram:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass   # the caller exited mid long-poll
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -87,6 +90,8 @@ class FakeTelegram:
         with self.cond:
             self.calls.append((method, params))
             self.cond.notify_all()
+            if method == "getMe":
+                return {"id": 1, "is_bot": True, "username": "test_rootd_bot"}
             if method in ("sendMessage", "sendDocument"):
                 self.next_id += 1
                 return {"message_id": self.next_id}
@@ -512,6 +517,152 @@ class AgentSudoBackend(RootdTest):
         self.assertEqual(p.returncode, 0)
         self.assertTrue(rec.exists())
         self.assertNotIn("sendMessage", self.tg.all_text())
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="rootd-setup-"))
+        self.cfg = self.tmp / "etc" / "config"
+        self.tg = FakeTelegram()
+
+    def tearDown(self):
+        self.tg.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def setup_proc(self, *extra):
+        env = {k: v for k, v in os.environ.items() if k != "SUDO_UID"}
+        env["PATH"] = "/usr/bin:/bin"          # keep qrencode output predictable either way
+        return subprocess.Popen(
+            [sys.executable, str(DAEMON), "setup", "--config", str(self.cfg), "--allow-non-root",
+             "--api-base", self.tg.url, "--wait", "5", *extra],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+
+    def start_from(self, user=USER_ID):
+        self.tg.push({"message": {"message_id": 1, "from": {"id": user, "first_name": "Test"},
+                                  "chat": {"id": user, "type": "private"}, "text": "/start"}})
+
+    def run_until_uri(self, p, answers):
+        p.stdin.write(answers)
+        p.stdin.flush()
+        for line in p.stdout:
+            if "otpauth://" in line:
+                return line[line.index("otpauth://"):].strip()
+        self.fail("no otpauth URI; stderr: " + p.stderr.read())
+
+    def test_setup_with_totp_writes_a_working_config(self):
+        self.start_from()
+        p = self.setup_proc()
+        uri = self.run_until_uri(p, f"{TOKEN}\ny\n")
+        secret = uri.split("secret=")[1].split("&")[0]
+        code = rootd.hotp(rootd.b32decode(secret), int(time.time()) // rootd.TOTP_STEP)
+        out, err = p.communicate(f"{code}\n", timeout=15)
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertEqual(self.cfg.stat().st_mode & 0o777, 0o600)
+        cfg = rootd.load_config(str(self.cfg), allow_non_root=True)
+        self.assertEqual((cfg["telegram_user_id"], cfg["allowed_uids"], cfg["totp"]),
+                         (USER_ID, {os.getuid()}, "on"))
+        self.assertEqual(cfg["totp_secret"], secret)
+        self.tg.wait_call("sendMessage", lambda q: "is set up on" in q["text"])
+        r = subprocess.run([sys.executable, str(DAEMON), "check", "--config", str(self.cfg),
+                            "--allow-non-root", "--send-test"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("bot @test_rootd_bot", r.stdout)
+        self.tg.wait_call("sendMessage", lambda q: "can reach you" in q["text"])
+
+    def test_wrong_totp_code_writes_nothing(self):
+        self.start_from()
+        p = self.setup_proc()
+        self.run_until_uri(p, f"{TOKEN}\ny\n")
+        _, err = p.communicate("000000\n111111\n222222\n", timeout=15)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("nothing written", err)
+        self.assertFalse(self.cfg.exists())
+
+    def test_not_confirmed_writes_nothing(self):
+        self.start_from()
+        p = self.setup_proc()
+        _, err = p.communicate(f"{TOKEN}\nn\n", timeout=15)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("not confirmed", err)
+        self.assertFalse(self.cfg.exists())
+
+    def test_no_totp(self):
+        self.start_from()
+        p = self.setup_proc("--no-totp", "--uid", "4321")
+        out, err = p.communicate(f"{TOKEN}\ny\n", timeout=15)
+        self.assertEqual(p.returncode, 0, out + err)
+        cfg = rootd.load_config(str(self.cfg), allow_non_root=True)
+        self.assertEqual((cfg["totp"], cfg["allowed_uids"]), ("off", {4321}))
+
+    def test_no_start_message(self):
+        p = self.setup_proc("--wait", "1")
+        _, err = p.communicate(f"{TOKEN}\n", timeout=15)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no /start arrived", err)
+
+    def test_bad_token_and_existing_config(self):
+        p = self.setup_proc()
+        _, err = p.communicate("not a token\n", timeout=15)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("does not look like a bot token", err)
+        self.cfg.parent.mkdir(parents=True)
+        self.cfg.write_text("keep")
+        p = self.setup_proc()
+        _, err = p.communicate("", timeout=15)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("--force", err)
+        self.assertEqual(self.cfg.read_text(), "keep")
+
+
+class Install(unittest.TestCase):
+    def setUp(self):
+        self.stage = Path(tempfile.mkdtemp(prefix="rootd-stage-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.stage, ignore_errors=True)
+
+    def installer(self, *args):
+        return subprocess.run([str(ROOT / "install.sh"), *args, "--root", str(self.stage)],
+                              capture_output=True, text=True)
+
+    def test_staged_install_and_purge(self):
+        r = self.installer("--rootd")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        daemon = self.stage / "usr/local/libexec/agent-sudo-rootd"
+        units = self.stage / "etc/systemd/system"
+        self.assertFalse(daemon.is_symlink(), "root must run a copy, not a link into the clone")
+        self.assertEqual(daemon.read_bytes(), DAEMON.read_bytes())
+        self.assertEqual(daemon.stat().st_mode & 0o777, 0o755)
+        for unit in ("agent-sudo-rootd.socket", "agent-sudo-rootd.service"):
+            self.assertEqual((units / unit).stat().st_mode & 0o777, 0o644)
+        (self.stage / "etc/agent-sudo-rootd").mkdir(parents=True)
+        (self.stage / "etc/agent-sudo-rootd/config").write_text("secret")
+        r = self.installer("--uninstall-rootd")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(daemon.exists())
+        self.assertTrue((self.stage / "etc/agent-sudo-rootd/config").exists())
+        r = self.installer("--uninstall-rootd", "--purge")
+        self.assertFalse((self.stage / "etc/agent-sudo-rootd").exists())
+
+    def test_needs_root_without_staging(self):
+        if os.geteuid() == 0:
+            self.skipTest("running as root")
+        r = subprocess.run([str(ROOT / "install.sh"), "--rootd"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sudo ./install.sh --rootd", r.stderr)
+
+    def test_units_verify(self):
+        if not shutil.which("systemd-analyze"):
+            self.skipTest("systemd-analyze not installed")
+        service = (ROOT / "rootd/agent-sudo-rootd.service").read_text()
+        self.assertIn("ExecStart=/usr/bin/python3 -I /usr/local/libexec/agent-sudo-rootd serve", service)
+        (self.stage / "agent-sudo-rootd.service").write_text(
+            service.replace("/usr/local/libexec/agent-sudo-rootd", str(DAEMON)))
+        shutil.copy(ROOT / "rootd/agent-sudo-rootd.socket", self.stage)
+        r = subprocess.run(["systemd-analyze", "verify", str(self.stage / "agent-sudo-rootd.socket"),
+                            str(self.stage / "agent-sudo-rootd.service")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("agent-sudo-rootd", r.stderr)
 
 
 class Units(unittest.TestCase):

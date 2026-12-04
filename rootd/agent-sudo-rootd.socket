@@ -1,0 +1,13 @@
+[Unit]
+Description=agent-sudo-rootd socket (root commands approved from a phone)
+Documentation=https://github.com/citizenu03bb/agent-sudo
+
+[Socket]
+ListenStream=/run/agent-sudo-rootd.sock
+# Everyone may connect; the daemon accepts only the uids in its config
+# (checked with SO_PEERCRED) and runs nothing without the phone approval.
+SocketMode=0666
+Accept=no
+
+[Install]
+WantedBy=sockets.target

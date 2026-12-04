@@ -37,6 +37,7 @@ jobs:
           bash -n plugin/skills/agent-sudo/scripts/agent-sudo
           bash -n plugin/skills/agent-sudo/scripts/agent-sudo-dialog
           bash -n tests/run.sh
+          bash -n rootd/install-rootd.sh
           for script in tests/fakebin/*; do bash -n "$script"; done
       - name: Release metadata
         run: python3 tests/release-metadata.py

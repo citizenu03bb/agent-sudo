@@ -11,8 +11,11 @@ Telegram. Every request is logged to a root-owned log.
 
 Like agent-sudo, it authenticates and records; it decides no policy.
 
-Usage: agent-sudo-rootd serve [--config FILE] [--socket PATH]
-(socket activation when started by systemd with LISTEN_FDS).
+Usage:
+  agent-sudo-rootd setup   create the config: bot token, your Telegram id, TOTP
+  agent-sudo-rootd check   validate the config and reach the bot
+  agent-sudo-rootd serve   run the daemon (socket activation via LISTEN_FDS,
+                           as the systemd units do, or --socket PATH)
 
 Python 3.9+ standard library only.
 """
@@ -34,6 +37,8 @@ import socket
 import struct
 import subprocess
 import sys
+import getpass
+import shutil
 import threading
 import time
 import urllib.error
@@ -756,15 +761,166 @@ def serve_main(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- setup and check
+
+CONFIG_PATH = "/etc/agent-sudo-rootd/config"
+
+
+def ask(prompt: str, secret: bool = False) -> str:
+    if secret and sys.stdin.isatty():
+        return getpass.getpass(prompt).strip()
+    print(prompt, end="", flush=True)
+    line = sys.stdin.readline()
+    if not line:
+        raise EOFError("no answer")
+    return line.strip()
+
+
+def wait_for_start(tg: Telegram, seconds: int) -> dict | None:
+    """The sender of the first private /start message to the bot, or None."""
+    deadline = time.monotonic() + seconds
+    offset = 0
+    while time.monotonic() < deadline:
+        wait = max(1, min(25, int(deadline - time.monotonic())))
+        for upd in tg.call("getUpdates", {"offset": offset, "timeout": wait,
+                                          "allowed_updates": ["message"]}, timeout=wait + 15) or []:
+            offset = max(offset, upd.get("update_id", 0) + 1)
+            msg = upd.get("message") or {}
+            if ((msg.get("chat") or {}).get("type") == "private"
+                    and (msg.get("text") or "").startswith("/start") and msg.get("from")):
+                tg.call("getUpdates", {"offset": offset, "timeout": 0})   # consume it
+                return msg["from"]
+    return None
+
+
+def setup_main(args) -> int:
+    def fail(text: str) -> int:
+        print(f"agent-sudo-rootd setup: {text}", file=sys.stderr)
+        return 1
+
+    if os.geteuid() != 0 and not args.allow_non_root:
+        return fail("run it as root: sudo agent-sudo-rootd setup")
+    if os.path.exists(args.config) and not args.force:
+        return fail(f"{args.config} exists; use --force to replace it")
+    try:
+        token = ask("Bot token from @BotFather (create a new bot for this only): ", secret=True)
+        if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", token):
+            return fail("that does not look like a bot token (digits:letters)")
+        tg = Telegram(args.api_base, token, 0, 40)
+        try:
+            me = tg.call("getMe", {})
+        except Exception as exc:  # noqa: BLE001
+            return fail(f"Telegram refused the token: {exc}")
+        bot = f"@{me.get('username', '?')}"
+        print(f"Bot: {bot}. On your phone, open a chat with {bot} and send /start "
+              f"(waiting up to {args.wait} s)...", flush=True)
+        try:
+            user = wait_for_start(tg, args.wait)
+        except Exception as exc:  # noqa: BLE001
+            return fail(f"could not read the bot's messages: {exc} (a webhook on this bot "
+                        f"blocks polling; use a bot of its own)")
+        if not user:
+            return fail("no /start arrived; run setup again")
+        name = " ".join(filter(None, (user.get("first_name"), user.get("last_name"))))
+        handle = f" (@{user['username']})" if user.get("username") else ""
+        print(f"/start came from {name}{handle}, Telegram id {user['id']}.")
+        if ask("Is this you, and only you will approve root requests? [y/N] ").lower() not in ("y", "yes"):
+            return fail("not confirmed; nothing written")
+
+        uid = args.uid if args.uid is not None else os.environ.get("SUDO_UID")
+        if uid is None and args.allow_non_root:
+            uid = os.getuid()
+        if uid is None:
+            return fail("whose agents may ask? pass --uid UID (sudo sets this for you)")
+        uid = int(uid)
+        print(f"Requests will be accepted from uid {uid}.")
+
+        lines = [f"bot_token = {token}", f"telegram_user_id = {user['id']}",
+                 f"allowed_uids = {uid}"]
+        if args.api_base != DEFAULTS["api_base"]:
+            lines.append(f"api_base = {args.api_base}")
+        if args.no_totp:
+            lines.append("totp = off")
+            print("TOTP off: an Approve tap alone will run root commands.")
+        else:
+            key = secrets.token_bytes(20)
+            secret = base64.b32encode(key).decode().rstrip("=")
+            label = f"agent-sudo-rootd:{socket.gethostname()}"
+            uri = f"otpauth://totp/{label}?secret={secret}&issuer=agent-sudo-rootd"
+            print("\nAdd this to your authenticator app (it is the second factor for root):")
+            if shutil.which("qrencode"):
+                subprocess.run(["qrencode", "-t", "ansiutf8", uri], check=False)
+            print(uri, flush=True)
+            for left in (2, 1, 0):
+                code = ask("6-digit code your app shows now: ").replace(" ", "")
+                if re.fullmatch(r"\d{6}", code) and totp_match(key, code, time.time(), -1) is not None:
+                    break
+                if not left:
+                    return fail("no matching code; nothing written")
+                print(f"That code does not match ({left} tries left). Check the clock and the entry.")
+            lines.append(f"totp_secret = {secret}")
+    except EOFError:
+        return fail("input ended; nothing written")
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.config)), mode=0o700, exist_ok=True)
+    tmp = args.config + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("# agent-sudo-rootd; written by `agent-sudo-rootd setup`. Keep it root 0600.\n")
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, args.config)
+    print(f"Wrote {args.config}.")
+    Telegram(args.api_base, token, user["id"], 40).quiet("sendMessage", {
+        "chat_id": user["id"],
+        "text": f"agent-sudo-rootd is set up on {socket.gethostname()}. Root requests "
+                f"from uid {uid} will appear here; nothing runs until you approve."})
+    return 0
+
+
+def check_main(args) -> int:
+    try:
+        cfg = load_config(args.config, args.allow_non_root)
+    except ConfigError as exc:
+        print(f"agent-sudo-rootd: {exc}", file=sys.stderr)
+        return 1
+    tg = Telegram(cfg["api_base"], cfg["bot_token"], cfg["telegram_user_id"], 40)
+    try:
+        me = tg.call("getMe", {})
+    except Exception as exc:  # noqa: BLE001
+        print(f"agent-sudo-rootd: config is valid, but Telegram failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"config {args.config}: valid\nbot @{me.get('username', '?')}, "
+          f"approver Telegram id {cfg['telegram_user_id']}, "
+          f"allowed uids {', '.join(map(str, sorted(cfg['allowed_uids'])))}, "
+          f"TOTP {cfg['totp']}, timeout {cfg['timeout']} s")
+    if args.send_test:
+        tg.call("sendMessage", {"chat_id": cfg["telegram_user_id"],
+                                "text": "agent-sudo-rootd check: this bot can reach you."})
+        print("test message sent")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="agent-sudo-rootd", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="run the daemon")
-    s.add_argument("--config", default="/etc/agent-sudo-rootd/config")
+    s.add_argument("--config", default=CONFIG_PATH)
     s.add_argument("--socket", help="listen here instead of the configured path")
     s.add_argument("--allow-non-root", action="store_true", help="tests only")
+    u = sub.add_parser("setup", help="create the config interactively")
+    u.add_argument("--config", default=CONFIG_PATH)
+    u.add_argument("--uid", type=int, help="whose agents may ask (default: the sudo caller)")
+    u.add_argument("--no-totp", action="store_true", help="an Approve tap alone is enough")
+    u.add_argument("--force", action="store_true", help="replace an existing config")
+    u.add_argument("--wait", type=int, default=300, help="seconds to wait for /start")
+    u.add_argument("--api-base", default=DEFAULTS["api_base"], help=argparse.SUPPRESS)
+    u.add_argument("--allow-non-root", action="store_true", help="tests only")
+    c = sub.add_parser("check", help="validate the config and reach the bot")
+    c.add_argument("--config", default=CONFIG_PATH)
+    c.add_argument("--send-test", action="store_true", help="also send a test message")
+    c.add_argument("--allow-non-root", action="store_true", help="tests only")
     args = ap.parse_args(argv)
-    return serve_main(args)
+    return {"serve": serve_main, "setup": setup_main, "check": check_main}[args.cmd](args)
 
 
 if __name__ == "__main__":

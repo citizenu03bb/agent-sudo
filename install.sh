@@ -3,6 +3,10 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 skill=$here/plugin/skills/agent-sudo
+# The optional root service for the telegram backend has its own installer.
+for arg in "$@"; do
+  case $arg in --rootd|--uninstall-rootd) exec "$here/rootd/install-rootd.sh" "$@" ;; esac
+done
 install_home=$HOME
 agents=()
 while [ $# -gt 0 ]; do
@@ -12,6 +16,7 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo 'usage: ./install.sh [--agent claude|codex|pi|antigravity]... [--home DIRECTORY]'
       echo 'Without --agent, detect existing agent configuration directories.'
+      echo 'Phone approval (telegram backend): sudo ./install.sh --rootd (see --rootd --help).'
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 64 ;;
   esac

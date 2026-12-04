@@ -1,0 +1,21 @@
+[Unit]
+Description=agent-sudo-rootd: root commands approved from a phone
+Documentation=https://github.com/citizenu03bb/agent-sudo
+Requires=agent-sudo-rootd.socket
+After=agent-sudo-rootd.socket network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# -I: ignore PYTHON* variables and user site directories.
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/agent-sudo-rootd serve --config /etc/agent-sudo-rootd/config
+# Started on demand by the socket; exits after a minute without requests.
+Restart=no
+# Approved commands need full root, so no sandboxing here. Stopping or
+# upgrading the daemon must not kill a command already approved and running
+# (an apt upgrade, say): only the daemon itself is stopped.
+KillMode=process
+UMask=0022
+
+[Install]
+Also=agent-sudo-rootd.socket
