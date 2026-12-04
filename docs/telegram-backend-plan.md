@@ -1,8 +1,8 @@
 # Plan: approving root requests from a phone (`telegram` backend + `agent-sudo-rootd`)
 
-Status: phases 1 to 3 done (2026-12-04), except phase 3's check on a clean
-VM: the installer is tested in a staging directory only. Next: phase 4, the
-first real install and live checks on the desktop.
+Status: phases 1 to 3 done; phase 4 started 2026-12-04: installed on the
+desktop, first live request approved from the phone (see Live check
+results). Phase 3's clean-VM check is still open.
 
 ## Problem
 
@@ -273,4 +273,17 @@ longer edit it without root.
 
 ## Live check results
 
-(phase 4)
+First real install on the maintainer's desktop on 2026-12-04 (Ubuntu, systemd
+259, Python 3.14): `sudo ./install.sh --rootd`, a new bot with group joins
+disabled, TOTP in Google Authenticator. The copy matches the repo, root-owned
+0755; `/etc/agent-sudo-rootd` is 0700, so a user can't even list it; the
+socket is enabled and the service starts on demand.
+
+| Agent / setting | Result |
+|---|---|
+| Claude Code, local desktop session, `AGENT_SUDO_BACKEND=telegram` | OK: request 5049b828, Approve + TOTP, `id -u` printed `0`, exit 0; `log.tsv` row `approved 0 … telegram`; root log created 0600 |
+| Claude Code over Remote Control | to do |
+| ssh session | to do |
+| Antigravity | to do |
+| Codex, sandboxed and escalated | to do |
+| `NoNewPrivileges` systemd user service (nanobot broker) | to do |
