@@ -163,7 +163,8 @@ class RootdTest(unittest.TestCase):
     def config(self, **over):
         cfg = {"bot_token": TOKEN, "telegram_user_id": USER_ID, "allowed_uids": os.getuid(),
                "api_base": self.tg.url, "socket": self.sock, "log": self.log,
-               "state_dir": self.tmp / "state", "totp": self.totp, "poll_timeout": 1,
+               "state_dir": self.tmp / "state", "background_dir": self.tmp / "bg",
+               "totp": self.totp, "poll_timeout": 1,
                "timeout": 30}
         if self.totp == "on":
             cfg["totp_secret"] = SECRET
@@ -535,6 +536,61 @@ class TapOnly(RootdTest):
         rootd.Daemon._set(None, req, "approved", "tap")
         self.assertEqual(req.state, "cancelled")
         self.assertFalse(rootd.Daemon._set(None, req, "approved", "tap"))   # final stays final
+
+    def wait_for(self, cond, seconds=10, what="condition"):
+        deadline = time.monotonic() + seconds
+        while not cond():
+            if time.monotonic() > deadline:
+                self.fail(f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def test_background_output_goes_to_a_file_and_the_writer_lives(self):
+        marker = self.tmp / "marker"
+        p = self.client("sh", "-c", f"echo now; (sleep 2; echo late && touch {marker}) &")
+        self.tg.press(self.tg.request_message(), "a")
+        rc, out, err = self.finish(p)
+        self.assertEqual((rc, out), (0, "now\n"))
+        self.assertIn("left processes holding its output", err)
+        files = list((self.tmp / "bg").glob("background-*.log"))
+        self.assertEqual(len(files), 1)
+        self.assertIn(str(files[0]), err)
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        self.wait_for(marker.exists, what="the background writer (killed by SIGPIPE?)")
+        self.wait_for(lambda: files[0].read_text() == "late\n", what="late output in the file")
+        self.assertEqual(self.log_rows()[-1][2], "background-output")
+        self.assertEqual(self.log_rows()[-1][5], str(files[0]))
+
+    def test_background_output_cap(self):
+        self.restart(background_cap=1000)
+        marker = self.tmp / "marker"
+        p = self.client("sh", "-c", f"(sleep 2; head -c 5000 /dev/zero | tr '\\0' x && touch {marker}) &")
+        self.tg.press(self.tg.request_message(), "a")
+        self.assertEqual(self.finish(p)[0], 0)
+        self.wait_for(marker.exists, what="the writer past the cap")
+        f = next((self.tmp / "bg").glob("background-*.log"))
+        self.wait_for(lambda: "discarded" in f.read_text(), what="the cap note")
+        self.assertTrue(f.read_text().startswith("x" * 1000 + "\n[agent-sudo-rootd: 1000 bytes kept"))
+
+    def test_silent_background_process_leaves_no_file(self):
+        p = self.client("sh", "-c", "sleep 2 &")
+        self.tg.press(self.tg.request_message(), "a")
+        self.assertEqual(self.finish(p)[0], 0)
+        self.wait_for(lambda: not list((self.tmp / "bg").glob("background-*.log")), what="cleanup")
+
+    def test_daemon_stop_while_a_command_runs(self):
+        marker = self.tmp / "marker"
+        p = self.client("sh", "-c", f"sleep 7; echo after && touch {marker}")
+        self.tg.press(self.tg.request_message(), "a")
+        self.wait_for(lambda: any(r[2] == "started" for r in self.log_rows()), what="start record")
+        self.daemon.send_signal(signal.SIGTERM)
+        self.daemon.wait(15)
+        rc, _, err = self.finish(p)
+        self.assertEqual(rc, 1)
+        self.assertIn("may still be running", err)
+        self.assertIn("unmonitored", [r[2] for r in self.log_rows()])
+        self.wait_for(marker.exists, seconds=12, what="the command after the daemon stopped")
+        f = next((self.tmp / "bg").glob("background-*.log"))
+        self.wait_for(lambda: f.read_text() == "after\n", what="its output in the file")
 
     def restart(self, **over):
         self.daemon.send_signal(signal.SIGTERM)

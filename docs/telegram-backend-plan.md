@@ -363,6 +363,14 @@ A Codex review of phases 1-5 found 23 issues; all are fixed, with tests:
   maps outcomes, keeps output bounded and decodes it leniently, and on its
   own timeout sends SIGTERM and reports an approved command as possibly
   still running (`interrupted-running`).
+- **Leftover output** (after the review, Pat's choice): output pipes still
+  held 1 s after the command exits, or held by a running command when the
+  daemon stops, go to a detached `drain` process (the daemon's own file,
+  `pass_fds`, own session; KillMode=process keeps it across restarts). It
+  copies them to `background-<rid>.log` in `background_dir` (0700, file
+  0600 `O_EXCL|O_NOFOLLOW`), keeps `background_cap` bytes (4 MiB), reads and
+  drops the rest, and exits at EOF; an empty file is removed. The client
+  gets one stderr line, the log a `background-output` record.
 - Not changed: refusing to run code from user-writable folders is policy, not
   authentication; the README says so. When away detection can't tell, `auto`
   assumes the desktop, as documented.

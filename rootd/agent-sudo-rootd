@@ -80,8 +80,12 @@ DEFAULTS = {
     "poll_timeout": "25",            # Telegram long-poll seconds
     "idle_exit": "60",               # socket-activated only; 0 = never
     "lang": "C.UTF-8",
+    # Output of processes an approved command leaves running (see drain_main).
+    "background_dir": "/var/log/agent-sudo-rootd",
+    "background_cap": "4194304",     # bytes kept per request; the rest is read and discarded
 }
-INT_KEYS = ("timeout", "max_pending", "max_connections", "poll_timeout", "idle_exit")
+INT_KEYS = ("timeout", "max_pending", "max_connections", "poll_timeout", "idle_exit",
+            "background_cap")
 
 
 class ConfigError(Exception):
@@ -424,6 +428,9 @@ class Request:
         self.attempts = 0
         self.done = threading.Event()    # a final state was reached
         self.noted = threading.Event()   # ...and the phone was told
+        self.pipes: list = []            # the command's stdout/stderr read ends while it runs
+        self.background = ""             # where leftover output went, if anywhere
+        self.handed_off = False
 
 
 class Daemon:
@@ -483,7 +490,8 @@ class Daemon:
         uid, pid, detected agent, approval, request id, stdin sha256.
         Only "started" records (what root is about to run) keep every field whole."""
         if req:
-            argv, cwd, reason, agent = req.argv, req.cwd, req.reason, req.agent
+            argv, cwd, agent = req.argv, req.cwd, req.agent
+            reason = reason or req.reason
             uid, pid, detected = req.uid, req.pid, req.detected
         command = " ".join(quote_arg(a) for a in argv or [])
         fields = [time.strftime("%Y-%m-%dT%H:%M:%S%z"), agent, outcome, rc, cwd, reason,
@@ -599,7 +607,8 @@ class Daemon:
             time.sleep(0.1)
         with self.lock:
             running = list(self.running.values())
-        for req in running:   # KillMode=process: the command goes on without us
+        for req in running:   # KillMode=process: the command goes on without us,
+            self.hand_off(req)  # and its output must not hit a closed pipe
             try:
                 self.log(req, "unmonitored", "-")
             except OSError:
@@ -745,6 +754,8 @@ class Daemon:
             self.reply(conn, {"status": "approved", "id": req.rid, "approval": req.approval})
             rc, seconds = self.run(req, conn)
             self.log(req, "approved", rc)
+            if req.background:
+                self.log(req, "background-output", "-", reason=req.background)
         finally:
             with self.lock:
                 self.running.pop(req.rid, None)
@@ -830,10 +841,12 @@ class Daemon:
                     pass
         threading.Thread(target=feed, daemon=True).start()
 
+        with self.lock:
+            req.pipes = [proc.stdout, proc.stderr]
         sel = selectors.DefaultSelector()
         sel.register(proc.stdout, selectors.EVENT_READ, 1)
         sel.register(proc.stderr, selectors.EVENT_READ, 2)
-        grace = None    # after exit, a background child may hold the pipes: drain 1 s more
+        grace = None    # after exit, a background child may hold the pipes: relay 1 s more
         while sel.get_map():
             if grace is None and proc.poll() is not None:
                 grace = time.monotonic() + 1
@@ -845,13 +858,61 @@ class Daemon:
                     send(key.data, data)
                 else:
                     sel.unregister(key.fileobj)
+        left = [key.fileobj for key in sel.get_map().values()]
         sel.close()
+        with self.lock:
+            req.pipes = left            # only the ones still open go to a drainer
+        if left:
+            self.hand_off(req)
+            send(2, (f"agent-sudo-rootd: the command left processes holding its output; what "
+                     f"they write goes to {req.background}\n" if req.background else
+                     "agent-sudo-rootd: the command left processes holding its output, and it "
+                     "could not be kept: they may get SIGPIPE when they write\n").encode())
+        with self.lock:
+            req.pipes = []
         proc.stdout.close()
         proc.stderr.close()
         rc = proc.wait()
         if rc < 0:
             rc = 128 - rc
         return rc, time.monotonic() - start
+
+    def hand_off(self, req: Request) -> None:
+        """Give the command's still-open output pipes to a detached drainer process
+        that copies them to background-<rid>.log, so a process the command left
+        running never writes into a closed pipe (EPIPE, or death by SIGPIPE).
+        The drainer outlives the daemon (KillMode=process) and exits at EOF."""
+        with self.lock:
+            if req.handed_off:
+                return
+            req.handed_off = True
+            fds = []
+            for f in req.pipes:
+                try:
+                    fds.append(os.dup(f.fileno()))
+                except (OSError, ValueError):     # closed meanwhile
+                    pass
+        if not fds:
+            return
+        log_fd = -1
+        try:
+            private_dir(self.cfg["background_dir"])
+            path = os.path.join(self.cfg["background_dir"], f"background-{req.rid}.log")
+            log_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, 0o600)
+            subprocess.Popen(
+                [sys.executable, "-I", os.path.realpath(__file__), "drain", "--path", path,
+                 "--cap", str(self.cfg["background_cap"]), "--log-fd", str(log_fd),
+                 "--fds", ",".join(map(str, fds))],
+                pass_fds=fds + [log_fd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True, env={"PATH": ROOT_PATH})
+            req.background = path
+        except (OSError, ConfigError) as exc:
+            print(f"agent-sudo-rootd: cannot keep the leftover output of {req.rid}: {exc}",
+                  file=sys.stderr)
+        finally:
+            for fd in fds + ([log_fd] if log_fd >= 0 else []):
+                os.close(fd)
 
     # ------------------------------------------------ decisions
 
@@ -1177,6 +1238,49 @@ def self_check() -> str:
         p = os.path.dirname(p)
 
 
+def drain_main(args) -> int:
+    """Internal: copy leftover output pipes to an already opened file, keeping at
+    most --cap bytes and reading (and dropping) the rest, until EOF on all of them."""
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)    # stay until the writers are done
+    fds = [int(x) for x in args.fds.split(",") if x]
+    written, capped = 0, False
+    sel = selectors.DefaultSelector()
+    for fd in fds:
+        os.set_blocking(fd, True)
+        sel.register(fd, selectors.EVENT_READ)
+    while sel.get_map():
+        for key, _ in sel.select():
+            try:
+                data = os.read(key.fd, 65536)
+            except OSError:
+                data = b""
+            if not data:
+                sel.unregister(key.fd)
+                os.close(key.fd)
+                continue
+            if written < args.cap:
+                part = data[:args.cap - written]
+                try:
+                    os.write(args.log_fd, part)
+                except OSError:
+                    pass
+                written += len(part)
+            if written >= args.cap and not capped:
+                capped = True
+                try:
+                    os.write(args.log_fd, f"\n[agent-sudo-rootd: {args.cap} bytes kept; later "
+                                          f"output was read and discarded]\n".encode())
+                except OSError:
+                    pass
+    if written == 0:
+        try:
+            os.unlink(args.path)
+        except OSError:
+            pass
+    return 0
+
+
 def serve_main(args) -> int:
     if os.geteuid() != 0 and not args.allow_non_root:
         print("agent-sudo-rootd: serve must run as root (tests: --allow-non-root)", file=sys.stderr)
@@ -1374,8 +1478,14 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--config", default=CONFIG_PATH)
     c.add_argument("--send-test", action="store_true", help="also send a test message")
     c.add_argument("--allow-non-root", action="store_true", help="tests only")
+    d = sub.add_parser("drain", help="internal: keeps the output of processes a command left running")
+    d.add_argument("--fds", required=True)
+    d.add_argument("--log-fd", type=int, required=True)
+    d.add_argument("--path", required=True)
+    d.add_argument("--cap", type=int, required=True)
     args = ap.parse_args(argv)
-    return {"serve": serve_main, "setup": setup_main, "check": check_main}[args.cmd](args)
+    return {"serve": serve_main, "setup": setup_main, "check": check_main,
+            "drain": drain_main}[args.cmd](args)
 
 
 if __name__ == "__main__":

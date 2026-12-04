@@ -24,7 +24,7 @@ The point is that every root action is attributed to you and logged with your re
 1. **Never call `sudo` (or `pkexec`, `run0`, `su`) directly.** No `sudo -S`, never echo, pipe or ask for a password in chat.
 2. **One request per step, so batch.** Each call has one request review when required and one log entry; authentication may require another dialog. Put a privileged sequence in one call and show the script inline, so the user sees all of it in the prompt and the log:
    `agent-sudo --reason "install foo from the distro repo" -- sh -c 'apt-get update && apt-get install -y foo'`
-   Keep unprivileged steps (downloads, builds, reads) outside the call.
+   Keep unprivileged steps (downloads, builds, reads) outside the call. Start long-running services with `systemctl start` or `systemd-run`, or redirect them (`cmd >/var/log/foo.log 2>&1 &`), never as a bare background job: its output can't reach you after the call returns.
 3. **What the user sees must be what runs.** Don't hand `agent-sudo` a script file from a temp or project path: the user can't read its contents in the dialog. Inline it with `sh -c '...'`, or pipe it in: stdin is captured and shown in the dialog, so these are fine:
    `agent-sudo --reason "..." -- sh <<'EOF'` … `EOF`
    `agent-sudo --reason "write foo config" -- tee /etc/foo.conf <<'EOF'` … `EOF`
