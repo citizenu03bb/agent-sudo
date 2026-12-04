@@ -1,0 +1,181 @@
+# Plan: approving root requests from a phone (`telegram` backend + `agent-sudo-rootd`)
+
+Status: planned, not started (2026-12-04).
+
+## Problem
+
+agent-sudo asks for approval on the desktop: zenity for sudo, or the polkit
+prompt for pkexec and run0. That fails, or asks the wrong place, when the user
+is not at the screen:
+
+- an agent driven remotely while the session runs on this machine (Claude
+  Code over Remote Control, an agent reached over ssh, Antigravity left
+  running);
+- a chat-driven agent such as nanobot, whose gateway runs as a systemd user
+  unit with `NoNewPrivileges=yes`, so sudo and pkexec cannot work there at all.
+
+Today the first case shows a dialog on an empty screen and times out (77). The
+second case exits 69.
+
+## Goal
+
+Keep `agent-sudo --reason ... -- cmd` the same for every agent. Add a backend
+that sends the request to the user's phone (Telegram), shows the same details
+as the desktop dialog, and runs the command as root once the user approves.
+As with the other backends, agent-sudo authenticates and logs; it decides no
+policy.
+
+Out of scope: agents running on someone else's machines (cloud sessions). They
+cannot reach a local socket.
+
+## Design
+
+```
+agent ─▶ agent-sudo (client, user) ─unix socket─▶ agent-sudo-rootd (root, system service)
+                                                     ├─▶ Telegram bot ▶ phone: request + [Approve] [Deny]
+                                                     │                        (+ TOTP code reply)
+                                                     └─▶ runs the command as root, stdout/stderr straight
+                                                         to the client's fds, logs to a root-owned log
+```
+
+### Why a root daemon
+
+- Under `no_new_privs`, setuid sudo and pkexec cannot raise privileges. A unix
+  socket to a process that already has them still works.
+- A process running as the same user cannot be trusted to check the approval:
+  any other process of that user could read or forge it. So the check (bot
+  token, TOTP secret, pending requests) has to live in a root-owned process
+  and root-owned files.
+- The user's sudo password is never typed into Telegram (messages are stored
+  on Telegram's servers). The phone factor replaces it.
+
+### Daemon: `agent-sudo-rootd`
+
+- Python 3 standard library only (`socket`, `urllib`, `json`, `hmac`), one
+  file, installed as a **root-owned copy** in `/usr/local/libexec/`. Never a
+  symlink into the user's clone: root would run code the user (and any agent)
+  can edit.
+- Started by socket activation (`agent-sudo-rootd.socket`, path
+  `/run/agent-sudo-rootd.sock`). It polls Telegram only while requests are
+  pending and exits after a short idle period.
+- Accepts only the uids listed in its config, checked with `SO_PEERCRED`.
+- Config and secrets in `/etc/agent-sudo-rootd/config`, root 0600: bot token,
+  the allowed Telegram user id, the TOTP secret, timeouts, allowed uids.
+- Its own bot, separate from any other bot on the machine. Telegram delivers
+  each bot's updates to one poller only, so sharing a bot with a chat agent
+  is not possible anyway.
+
+### Protocol (client ↔ daemon)
+
+One JSON request per connection, plus file descriptors:
+
+- request: `argv`, `cwd`, `reason`, `agent` (claimed), captured `stdin`
+  (base64, the same 10 s capture agent-sudo already does), `timeout`;
+- the client's stdout and stderr fds passed with `SCM_RIGHTS`, so the
+  command's output reaches the agent directly, as with sudo;
+- replies: `pending` → `approved` | `denied` | `expired` → `exit <code>`.
+
+The daemon also derives the agent from the peer pid's process ancestry (the
+same detection as the client) and shows both names when they differ. Both are
+labels only, since anything running as the user can fake them.
+
+### Approval on the phone
+
+1. The bot sends: agent (claimed / detected), reason (marked unverified),
+   cwd, exact command, stdin (in full when short, otherwise as an attached
+   file with its hash), request id, expiry. Buttons: **Approve** / **Deny**.
+2. Each button press is checked: it must come from the allowed Telegram user
+   id, carry a one-use random nonce bound to the request, and arrive before
+   the request expires.
+3. With TOTP on (the default): after Approve, the bot asks for the 6-digit
+   code as a reply. The daemon checks it (RFC 6238, ±1 step, a step is never
+   accepted twice) and then tries to delete that message.
+4. The message is then edited to show the outcome: denied, expired,
+   cancelled, or ran (exit code and duration). **Command output never goes to
+   Telegram.**
+
+Why TOTP by default: a tap only proves someone has the unlocked phone, so a
+lost Telegram account would mean root one tap away. The code is checked by
+the daemon and never passes through the agent, its model, or the client.
+
+### Execution
+
+- The daemon forks, sets the requested cwd and a reset environment
+  (`PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  `LANG`, `HOME=/root`), writes the captured stdin into a pipe, and execs
+  argv with the passed stdout and stderr.
+- If the client disconnects before approval, the request is cancelled and the
+  phone message updated. Once the command has started it runs to the end, and
+  its exit code is logged.
+- At most a few pending requests at once (default 3); more are refused with 69.
+
+### Logging
+
+- Root-owned `/var/log/agent-sudo-rootd.log`, in the same TSV format as the
+  client log, plus peer uid/pid, detected agent and approval method. Agents
+  cannot edit it, unlike the user's `log.tsv`.
+- The client still writes its usual `log.tsv` line with `backend=telegram`.
+
+### Client: `telegram` backend in `agent-sudo`
+
+- `backend = telegram` (config or `AGENT_SUDO_BACKEND`). Works under
+  `no_new_privs`, since a socket connect is enough.
+- Under `confirm = auth` as well, every telegram request is reviewed, the
+  same as with pkexec and run0. There is no remembered login to reuse.
+- Exit codes are unchanged: 77 for denied, expired or cancelled; 69 when the
+  daemon is not installed or not reachable, or too many requests are pending;
+  otherwise the command's own code.
+- `--timeout` (default 300 s for this backend) must fit the calling agent's
+  tool timeout. Claude Code's Bash tool times out after 2 min by default and
+  10 min at most, so the skill should tell agents to set their tool timeout or
+  expect 77.
+- `auto` does not pick telegram while the desktop is in use. Phase 5 adds an
+  "away" rule.
+
+### Setup
+
+`agent-sudo-rootd setup` (run with sudo, interactive):
+
+1. ask for the bot token (from BotFather);
+2. ask the user to send `/start` to the bot, then record that user id;
+3. generate the TOTP secret and print an `otpauth://` URI (as a QR code with
+   `qrencode` when installed);
+4. write the config, install the units, and enable the socket.
+
+`install.sh --rootd` copies the daemon and units (root-owned) and runs setup.
+Uninstall removes the units, the copy and `/etc/agent-sudo-rootd/`.
+
+## Phases
+
+| # | Work | Done when |
+|---|---|---|
+| 0 | Decisions: TOTP default on; output never sent to Telegram; command keeps running after the client disconnects; max pending; default timeout | written in this file |
+| 1 | Daemon core: socket, `SO_PEERCRED`, fd passing, exec, root log, TOTP, fake Telegram server for tests (`api_base` config); test mode runs as the current user | hermetic tests pass in CI, never as root |
+| 2 | Client backend `telegram` in `scripts/agent-sudo` + dry-run + tests in `tests/run.sh` against a fake daemon socket | existing tests still pass, new cases cover 0/69/77, stdin and output |
+| 3 | `setup`, units, `install.sh --rootd`, README sections (Backends, Security model, Install) | install, setup and uninstall on a clean VM |
+| 4 | Live checks on the real desktop: Claude Code over Remote Control, ssh, Antigravity, Codex (sandboxed and escalated), a `no_new_privs` systemd user service | each result recorded below |
+| 5 | `auto` picks telegram when the user is away: session `LockedHint` via `loginctl`, or idle time; optional "both" mode (desktop dialog and phone, first answer wins) | tests + live check |
+| 6 | Release (minor version bump), release notes | tag pushed (maintainer's step) |
+
+## Integrations outside this repository
+
+- **nanobot** (private broker repository): a `root_request(argv, reason)` broker
+  tool that calls `agent-sudo --backend telegram --agent nanobot`. The broker's
+  MCP tool timeout is 660 s, so a blocking call within the default 300 s fits.
+  The agent's own bwrap sandbox never needs agent-sudo.
+- **Codex**: its sandbox blocks the system bus and most of the filesystem.
+  Whether it also blocks a connect to `/run/agent-sudo-rootd.sock` is checked
+  in phase 4. If it does, the documented path stays "request escalation".
+
+## Open questions
+
+- Could the Telegram polling run as an unprivileged helper, leaving root
+  only for the executor? That would mean less root code facing the network,
+  but whoever runs the helper can approve, so its uid would need protecting
+  as much as root. Revisit after phase 1.
+- Other transports (ntfy, Matrix, Signal) behind the same daemon interface?
+  Not before the Telegram path is proven.
+
+## Live check results
+
+(phase 4)
