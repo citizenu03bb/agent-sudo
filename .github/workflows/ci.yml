@@ -44,6 +44,8 @@ jobs:
         run: python3 tests/install.py
       - name: Functional tests (simulated backends, no root commands)
         run: bash tests/run.sh
+      - name: agent-sudo-rootd tests (fake Telegram API, runs as the CI user)
+        run: python3 tests/rootd.py
       - name: Real Zenity geometry on an 800 x 600 screen
         run: |
           xvfb-run -a zenity --version

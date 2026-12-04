@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+"""agent-sudo-rootd: run root commands that the user approved on their phone.
+
+A root service on a unix socket. A client (agent-sudo's `telegram` backend, or
+`agent-sudo-rootd request`) sends one request: argv, cwd, reason, agent name,
+captured stdin, plus its stdout and stderr file descriptors. The daemon sends
+the request to the user's Telegram account through its own bot, waits for
+Approve (and, unless turned off, a TOTP code reply), then runs the command as
+root with the client's stdout and stderr. Command output never goes to
+Telegram. Every request is logged to a root-owned log.
+
+Like agent-sudo, it authenticates and records; it decides no policy.
+
+Subcommands:
+  serve    run the daemon (socket activation, or --socket)
+  request  client: send one request and relay its outcome
+
+Exit codes of `request`: 77 denied, expired or cancelled; 69 the daemon can't
+be reached or refused to ask; 64 usage; otherwise the command's own code.
+
+Python 3.9+ standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import select
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+EX_USAGE, EX_UNAVAILABLE, EX_DENIED = 64, 69, 77
+MAX_REQUEST = 2 * 1024 * 1024        # bytes of JSON on the socket
+MAX_STDIN = 1024 * 1024              # decoded stdin bytes
+MESSAGE_LIMIT = 3800                 # Telegram's limit is 4096 characters
+INLINE_STDIN = 1000                  # longer stdin goes into the attached file
+CODE_ATTEMPTS = 3
+TOTP_STEP = 30
+ROOT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+DEFAULTS = {
+    "socket": "/run/agent-sudo-rootd.sock",
+    "socket_mode": "0666",           # access is checked per peer with SO_PEERCRED
+    "log": "/var/log/agent-sudo-rootd.log",
+    "state_dir": "/var/lib/agent-sudo-rootd",
+    "api_base": "https://api.telegram.org",
+    "allowed_uids": "",
+    "totp": "on",
+    "totp_secret": "",
+    "timeout": "300",                # default and maximum wait for a decision
+    "max_pending": "3",
+    "poll_timeout": "25",            # Telegram long-poll seconds
+    "idle_exit": "60",               # socket-activated only; 0 = never
+    "lang": "C.UTF-8",
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- config
+
+def load_config(path: str, allow_non_root: bool) -> dict:
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise ConfigError(f"cannot read config {path}: {exc.strerror}") from exc
+    if st.st_mode & 0o077:
+        raise ConfigError(f"{path} must not be readable or writable by group or others (chmod 600)")
+    if not allow_non_root and st.st_uid != 0:
+        raise ConfigError(f"{path} must be owned by root")
+    cfg = dict(DEFAULTS)
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if not sep or key not in DEFAULTS and key not in ("bot_token", "telegram_user_id"):
+                raise ConfigError(f"{path}:{n}: unknown or malformed setting")
+            cfg[key] = value
+    for key in ("bot_token", "telegram_user_id"):
+        if not cfg.get(key):
+            raise ConfigError(f"{path}: {key} is required")
+    try:
+        cfg["telegram_user_id"] = int(cfg["telegram_user_id"])
+        cfg["allowed_uids"] = {int(u) for u in re.split(r"[\s,]+", cfg["allowed_uids"]) if u}
+        for key in ("timeout", "max_pending", "poll_timeout", "idle_exit"):
+            cfg[key] = int(cfg[key])
+        cfg["socket_mode"] = int(cfg["socket_mode"], 8)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+    if not cfg["allowed_uids"]:
+        raise ConfigError(f"{path}: allowed_uids is required (the users who may ask)")
+    if cfg["totp"] not in ("on", "off"):
+        raise ConfigError(f"{path}: totp must be on or off")
+    if cfg["totp"] == "on":
+        try:
+            if len(b32decode(cfg["totp_secret"])) < 10:
+                raise ValueError
+        except ValueError as exc:
+            raise ConfigError(f"{path}: totp_secret must be base32, at least 80 bits "
+                              f"(or set totp = off)") from exc
+    return cfg
+
+
+def b32decode(secret: str) -> bytes:
+    s = secret.replace(" ", "").upper()
+    if not s:
+        raise ValueError("empty")
+    try:
+        return base64.b32decode(s + "=" * (-len(s) % 8))
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValueError(str(exc)) from exc
+
+
+# ---------------------------------------------------------------- TOTP (RFC 6238)
+
+def hotp(key: bytes, counter: int, digits: int = 6) -> str:
+    mac = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    code = struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF
+    return str(code % 10 ** digits).zfill(digits)
+
+
+def totp_match(key: bytes, code: str, now: float, last_step: int) -> int | None:
+    """Return the matching time step (±1 window), or None. Steps <= last_step never match."""
+    step = int(now) // TOTP_STEP
+    for s in (step - 1, step, step + 1):
+        if s > last_step and hmac.compare_digest(hotp(key, s), code):
+            return s
+    return None
+
+
+# ---------------------------------------------------------------- helpers
+
+def log_escape(value: str) -> str:
+    return (str(value).replace("\\", "\\\\").replace("\t", "\\t")
+            .replace("\n", "\\n").replace("\r", "\\r"))
+
+
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "pi": "Pi",
+               "agy": "Antigravity CLI", "antigravity": "Antigravity", "nanobot": "nanobot"}
+
+
+def detect_agent(pid: int) -> str:
+    """Nearest known agent in the process ancestry of pid (a label, not proof)."""
+    seen = 0
+    while pid > 1 and seen < 64:
+        seen += 1
+        try:
+            with open(f"/proc/{pid}/comm") as fh:
+                comm = fh.read().strip()
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                args = fh.read().split(b"\0")
+            with open(f"/proc/{pid}/stat") as fh:
+                ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        names = [comm] + [os.path.basename(a.decode(errors="replace")) for a in args[:2]]
+        for name in names:
+            if name in AGENT_NAMES:
+                return AGENT_NAMES[name]
+            if name.startswith("codex-"):
+                return "Codex"
+        pid = ppid
+    return "unknown agent"
+
+
+def command_display(argv: list[str]) -> str:
+    if len(argv) >= 3 and re.fullmatch(r"(/usr)?(/bin/)?(ba)?sh", argv[0]) and argv[1] == "-c":
+        extra = (" " + shlex.join(argv[3:])) if len(argv) > 3 else ""
+        return f"{argv[0]} -c script{extra}, script:\n{argv[2]}"
+    return shlex.join(argv)
+
+
+def stdin_display(data: bytes) -> tuple[str, bool]:
+    """(text for the message, whether the full stdin must go into the attachment)."""
+    if not data:
+        return "", False
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        text = data.decode("utf-8")
+        printable = all(c.isprintable() or c in "\n\t" for c in text)
+    except UnicodeDecodeError:
+        printable = False
+    if not printable:
+        return f"Stdin: binary, {len(data)} bytes, sha256 {digest}", False
+    if len(text) <= INLINE_STDIN:
+        return f"Stdin ({len(data)} bytes):\n{text}", False
+    return f"Stdin: {len(data)} bytes, sha256 {digest}, full text in the attached file", True
+
+
+# ---------------------------------------------------------------- Telegram
+
+class Telegram:
+    def __init__(self, api_base: str, token: str, chat_id: int, timeout: int):
+        self.base = f"{api_base.rstrip('/')}/bot{token}"
+        self.chat_id = chat_id
+        self.timeout = timeout
+
+    def call(self, method: str, params: dict, timeout: float | None = None):
+        req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(params).encode(),
+                                     headers={"Content-Type": "application/json"})
+        return self._send(req, timeout)
+
+    def _send(self, req, timeout):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                body = json.load(resp)
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.load(exc)
+            except ValueError:
+                raise RuntimeError(f"Telegram HTTP {exc.code}") from None
+        if not body.get("ok"):
+            raise RuntimeError(f"Telegram: {body.get('description', 'error')}")
+        return body.get("result")
+
+    def send_document(self, filename: str, content: bytes, caption: str):
+        boundary = secrets.token_hex(16)
+        parts = []
+        for name, value in (("chat_id", str(self.chat_id)), ("caption", caption)):
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                         f"{value}\r\n".encode())
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
+                     f'filename="{filename}"\r\nContent-Type: text/plain\r\n\r\n'.encode()
+                     + content + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            f"{self.base}/sendDocument", data=b"".join(parts),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        return self._send(req, None)
+
+    def quiet(self, method: str, params: dict):
+        """Best effort: edits, deletes and callback answers must not stop a request."""
+        try:
+            self.call(method, params)
+        except Exception as exc:  # noqa: BLE001
+            print(f"agent-sudo-rootd: {method} failed: {exc}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- requests
+
+class Request:
+    def __init__(self, rid, argv, cwd, reason, agent, detected, uid, pid, stdin, deadline):
+        self.rid, self.argv, self.cwd, self.reason = rid, argv, cwd, reason
+        self.agent, self.detected, self.uid, self.pid = agent, detected, uid, pid
+        self.stdin, self.deadline = stdin, deadline
+        self.nonce = secrets.token_hex(8)
+        self.state = "pending"           # pending, awaiting_code, approved, denied, expired, cancelled
+        self.approval = ""
+        self.msg_id = None
+        self.prompt_id = None
+        self.text = ""
+        self.attempts = 0
+        self.done = threading.Event()
+
+
+class Daemon:
+    def __init__(self, cfg: dict, listener: socket.socket, activated: bool):
+        self.cfg = cfg
+        self.listener = listener
+        self.activated = activated
+        self.tg = Telegram(cfg["api_base"], cfg["bot_token"], cfg["telegram_user_id"],
+                           cfg["poll_timeout"] + 15)
+        self.totp_key = b32decode(cfg["totp_secret"]) if cfg["totp"] == "on" else None
+        self.lock = threading.Lock()
+        self.wake = threading.Condition(self.lock)
+        self.pending: dict[str, Request] = {}
+        self.active = 0
+        self.last_activity = time.monotonic()
+        self.stopping = False
+        os.makedirs(cfg["state_dir"], mode=0o700, exist_ok=True)
+        self.state_file = os.path.join(cfg["state_dir"], "state.json")
+
+    # ------------------------------------------------ persistent state
+
+    def _state(self) -> dict:
+        try:
+            with open(self.state_file) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self, data: dict) -> None:
+        tmp = self.state_file + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, self.state_file)
+
+    # ------------------------------------------------ log
+
+    def log(self, req: Request | None, outcome: str, rc, *, argv=None, cwd="", reason="",
+            agent="", uid="", pid="", detected="") -> None:
+        if req:
+            argv, cwd, reason, agent = req.argv, req.cwd, req.reason, req.agent
+            uid, pid, detected = req.uid, req.pid, req.detected
+        fields = [time.strftime("%Y-%m-%dT%H:%M:%S%z"), agent, outcome, rc, cwd, reason,
+                  shlex.join(argv or []), "rootd-telegram", uid, pid, detected,
+                  req.approval if req else ""]
+        line = "\t".join(log_escape(f) for f in fields) + "\n"
+        fd = os.open(self.cfg["log"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(line)
+
+    # ------------------------------------------------ socket side
+
+    def serve(self) -> None:
+        threading.Thread(target=self.poll_loop, daemon=True).start()
+        self.listener.settimeout(1.0)
+        while not self.stopping:
+            try:
+                conn, _ = self.listener.accept()
+            except socket.timeout:
+                if self._idle_expired():
+                    break
+                continue
+            except OSError:
+                if self.stopping:
+                    break
+                raise
+            with self.lock:
+                self.active += 1
+                self.last_activity = time.monotonic()
+            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+        self.shutdown()
+
+    def _idle_expired(self) -> bool:
+        idle = self.cfg["idle_exit"]
+        with self.lock:
+            return (self.activated and idle > 0 and self.active == 0 and not self.pending
+                    and time.monotonic() - self.last_activity > idle)
+
+    def shutdown(self) -> None:
+        self.stopping = True
+        with self.lock:
+            reqs = list(self.pending.values())
+        for req in reqs:
+            self.decide(req, "cancelled")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.active == 0:
+                    break
+            time.sleep(0.1)
+
+    def handle(self, conn: socket.socket) -> None:
+        fds: list[int] = []
+        try:
+            fds = self._handle(conn)
+        except Exception as exc:  # noqa: BLE001 - report, never crash the daemon
+            print(f"agent-sudo-rootd: request failed: {exc!r}", file=sys.stderr)
+            self.reply(conn, {"status": "error", "rc": EX_UNAVAILABLE, "message": "internal error"})
+        finally:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            conn.close()
+            with self.lock:
+                self.active -= 1
+                self.last_activity = time.monotonic()
+
+    @staticmethod
+    def reply(conn: socket.socket, msg: dict) -> bool:
+        try:
+            conn.sendall(json.dumps(msg).encode() + b"\n")
+            return True
+        except OSError:
+            return False
+
+    def _receive(self, conn: socket.socket):
+        conn.settimeout(10)
+        data, fds, _, _ = socket.recv_fds(conn, 65536, 4)
+        try:
+            while len(data) < 4 or len(data) < 4 + struct.unpack(">I", data[:4])[0]:
+                if len(data) >= 4 and struct.unpack(">I", data[:4])[0] > MAX_REQUEST:
+                    raise ValueError("request too large")
+                chunk = conn.recv(65536)
+                if not chunk:
+                    raise ValueError("incomplete request")
+                data += chunk
+            conn.settimeout(None)
+            return json.loads(data[4:4 + struct.unpack(">I", data[:4])[0]]), fds
+        except (ValueError, OSError):
+            for fd in fds:
+                os.close(fd)
+            raise
+
+    def _handle(self, conn: socket.socket) -> list[int]:
+        pid, uid, _gid = struct.unpack("3i", conn.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid not in self.cfg["allowed_uids"]:
+            self.log(None, "refused", EX_UNAVAILABLE, uid=uid, pid=pid, reason="uid not allowed")
+            self.reply(conn, {"status": "error", "rc": EX_UNAVAILABLE,
+                              "message": f"uid {uid} may not ask agent-sudo-rootd"})
+            return []
+        try:
+            msg, fds = self._receive(conn)
+        except (ValueError, OSError) as exc:
+            self.reply(conn, {"status": "error", "rc": EX_USAGE, "message": f"bad request: {exc}"})
+            return []
+        problem = self._validate(msg, fds)
+        if problem:
+            self.reply(conn, {"status": "error", "rc": EX_USAGE, "message": problem})
+            return fds
+        stdin = base64.b64decode(msg.get("stdin", "") or "")
+        timeout = min(int(msg.get("timeout") or self.cfg["timeout"]), self.cfg["timeout"])
+        req = Request(secrets.token_hex(4), msg["argv"], msg["cwd"], msg["reason"],
+                      msg.get("agent") or "unknown agent", detect_agent(pid), uid, pid, stdin,
+                      time.monotonic() + timeout)
+        with self.lock:
+            if len(self.pending) >= self.cfg["max_pending"]:
+                busy = True
+            else:
+                busy = False
+                self.pending[req.rid] = req
+        if busy:
+            self.log(req, "refused", EX_UNAVAILABLE)
+            self.reply(conn, {"status": "error", "rc": EX_UNAVAILABLE,
+                              "message": "too many requests are waiting for approval"})
+            return fds
+        try:
+            self.announce(req, timeout)
+        except Exception as exc:  # noqa: BLE001
+            with self.lock:
+                self.pending.pop(req.rid, None)
+            self.log(req, "refused", EX_UNAVAILABLE)
+            self.reply(conn, {"status": "error", "rc": EX_UNAVAILABLE,
+                              "message": f"could not reach Telegram: {exc}"})
+            return fds
+        with self.wake:
+            self.wake.notify_all()       # start polling
+        self.reply(conn, {"status": "pending", "id": req.rid, "timeout": timeout})
+
+        while not req.done.wait(0.25):
+            if time.monotonic() > req.deadline:
+                self.decide(req, "expired")
+            elif self._client_gone(conn):
+                self.decide(req, "cancelled")
+        with self.lock:
+            self.pending.pop(req.rid, None)
+
+        if req.state != "approved":
+            self.log(req, req.state, EX_DENIED)
+            self.reply(conn, {"status": req.state})
+            return fds
+        self.reply(conn, {"status": "approved", "approval": req.approval})
+        rc, seconds = self.run(req, fds[0], fds[1])
+        fds = []                          # run() closed them
+        self.log(req, "approved", rc)
+        self.edit(req, f"Ran: exit {rc} after {seconds:.1f} s.")
+        self.reply(conn, {"status": "exit", "code": rc})
+        return fds
+
+    @staticmethod
+    def _validate(msg, fds) -> str:
+        if not isinstance(msg, dict):
+            return "request must be a JSON object"
+        if len(fds) != 2:
+            return "stdout and stderr file descriptors are required"
+        argv = msg.get("argv")
+        if (not isinstance(argv, list) or not argv
+                or not all(isinstance(a, str) and "\0" not in a for a in argv)):
+            return "argv must be a non-empty list of strings"
+        for key in ("cwd", "reason"):
+            if not isinstance(msg.get(key), str) or not msg[key].strip():
+                return f"{key} is required"
+        if not os.path.isabs(msg["cwd"]) or not os.path.isdir(msg["cwd"]):
+            return f"working directory {msg['cwd']!r} does not exist"
+        try:
+            if len(base64.b64decode(msg.get("stdin", "") or "", validate=True)) > MAX_STDIN:
+                return "stdin is larger than 1 MiB"
+        except (ValueError, TypeError):
+            return "stdin must be base64"
+        timeout = msg.get("timeout")
+        if timeout is not None and (not isinstance(timeout, int) or timeout <= 0):
+            return "timeout must be a positive number of seconds"
+        return ""
+
+    @staticmethod
+    def _client_gone(conn: socket.socket) -> bool:
+        p = select.poll()
+        p.register(conn, select.POLLIN | select.POLLHUP | select.POLLERR)
+        if not p.poll(0):
+            return False
+        try:
+            return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def run(self, req: Request, out_fd: int, err_fd: int) -> tuple[int, float]:
+        env = {"PATH": ROOT_PATH, "LANG": self.cfg["lang"], "HOME": "/root",
+               "USER": "root", "LOGNAME": "root", "SHELL": "/bin/sh"}
+        start = time.monotonic()
+        try:
+            proc = subprocess.Popen(req.argv, cwd=req.cwd, env=env, stdin=subprocess.PIPE,
+                                    stdout=out_fd, stderr=err_fd, start_new_session=True,
+                                    close_fds=True, umask=0o022)
+        except OSError as exc:
+            os.write(err_fd, f"agent-sudo-rootd: {req.argv[0]}: {exc.strerror}\n".encode())
+            os.close(out_fd)
+            os.close(err_fd)
+            return (126 if isinstance(exc, PermissionError) else 127), 0.0
+        os.close(out_fd)
+        os.close(err_fd)
+        try:
+            proc.communicate(req.stdin)
+        except BrokenPipeError:
+            proc.wait()
+        rc = proc.returncode
+        if rc < 0:
+            rc = 128 - rc
+        return rc, time.monotonic() - start
+
+    # ------------------------------------------------ decisions
+
+    def decide(self, req: Request, outcome: str, approval: str = "") -> bool:
+        with self.lock:
+            if req.state not in ("pending", "awaiting_code"):
+                return False
+            req.state = outcome
+            req.approval = approval
+        notes = {"approved": "Approved, running…", "denied": "Denied.",
+                 "expired": "Expired: no decision in time.",
+                 "cancelled": "Cancelled: the agent stopped waiting."}
+        self.edit(req, notes[outcome])
+        if req.prompt_id:
+            self.tg.quiet("deleteMessage", {"chat_id": self.tg.chat_id, "message_id": req.prompt_id})
+        req.done.set()
+        return True
+
+    def edit(self, req: Request, note: str, buttons: bool = False) -> None:
+        if req.msg_id is None:
+            return
+        params = {"chat_id": self.tg.chat_id, "message_id": req.msg_id,
+                  "text": f"{req.text}\n\n{note}"}
+        if buttons:
+            params["reply_markup"] = self.keyboard(req, approve=False)
+        self.tg.quiet("editMessageText", params)
+
+    @staticmethod
+    def keyboard(req: Request, approve: bool = True) -> dict:
+        row = []
+        if approve:
+            row.append({"text": "Approve", "callback_data": f"{req.rid}:{req.nonce}:a"})
+        row.append({"text": "Deny", "callback_data": f"{req.rid}:{req.nonce}:d"})
+        return {"inline_keyboard": [row]}
+
+    def announce(self, req: Request, timeout: int) -> None:
+        agent = req.agent if req.agent == req.detected else f"{req.agent} (detected: {req.detected})"
+        stdin_text, attach_stdin = stdin_display(req.stdin)
+        head = (f"agent-sudo: root request {req.rid}\n"
+                f"Agent: {agent}, uid {req.uid}, pid {req.pid}\n"
+                f"Reason (unverified): {req.reason}\n"
+                f"Directory: {req.cwd}\n")
+        full = head + f"Command: {command_display(req.argv)}\n"
+        if stdin_text:
+            full += stdin_text + "\n"
+        tail = (f"Expires in {timeout // 60} min {timeout % 60} s."
+                + (" Approve, then reply with your 6-digit code." if self.totp_key else ""))
+        text = full + tail
+        if attach_stdin or len(text) > MESSAGE_LIMIT:
+            body = full.encode()
+            if attach_stdin:
+                body += b"\n--- stdin ---\n" + req.stdin
+            digest = hashlib.sha256(body).hexdigest()
+            self.tg.send_document(f"request-{req.rid}.txt", body,
+                                  f"agent-sudo request {req.rid}: full request")
+            short = full if len(full) <= MESSAGE_LIMIT - 300 else head + "Command: (too long, see the file)\n"
+            text = (f"{short}Full request in the attached file request-{req.rid}.txt, "
+                    f"sha256 {digest}.\n{tail}")
+        req.text = text
+        sent = self.tg.call("sendMessage", {"chat_id": self.tg.chat_id, "text": text,
+                                            "reply_markup": self.keyboard(req)})
+        req.msg_id = sent["message_id"]
+
+    # ------------------------------------------------ Telegram side
+
+    def poll_loop(self) -> None:
+        offset = self._state().get("offset", 0)
+        while not self.stopping:
+            with self.wake:
+                while not self.pending and not self.stopping:
+                    self.wake.wait(1.0)
+            if self.stopping:
+                return
+            try:
+                updates = self.tg.call("getUpdates", {
+                    "offset": offset, "timeout": self.cfg["poll_timeout"],
+                    "allowed_updates": ["message", "callback_query"]})
+            except Exception as exc:  # noqa: BLE001
+                print(f"agent-sudo-rootd: getUpdates failed: {exc}", file=sys.stderr)
+                time.sleep(2)
+                continue
+            for upd in updates or []:
+                offset = max(offset, upd.get("update_id", 0) + 1)
+                try:
+                    if "callback_query" in upd:
+                        self.on_button(upd["callback_query"])
+                    elif "message" in upd:
+                        self.on_message(upd["message"])
+                except Exception as exc:  # noqa: BLE001
+                    print(f"agent-sudo-rootd: update failed: {exc!r}", file=sys.stderr)
+            if updates:
+                state = self._state()
+                state["offset"] = offset
+                self._save_state(state)
+
+    def on_button(self, cq: dict) -> None:
+        answer = {"callback_query_id": cq.get("id", "")}
+        if (cq.get("from") or {}).get("id") != self.tg.chat_id:
+            self.tg.quiet("answerCallbackQuery", {**answer, "text": "Not allowed."})
+            return
+        rid, _, rest = str(cq.get("data", "")).partition(":")
+        nonce, _, action = rest.partition(":")
+        with self.lock:
+            req = self.pending.get(rid)
+        if (not req or not hmac.compare_digest(req.nonce, nonce)
+                or req.state not in ("pending", "awaiting_code")):
+            self.tg.quiet("answerCallbackQuery", {**answer, "text": "Unknown or finished request."})
+            return
+        if action == "d":
+            self.tg.quiet("answerCallbackQuery", {**answer, "text": "Denied."})
+            self.decide(req, "denied", "tap")
+        elif action == "a" and self.totp_key is None:
+            self.tg.quiet("answerCallbackQuery", {**answer, "text": "Approved."})
+            self.decide(req, "approved", "tap")
+        elif action == "a":
+            with self.lock:
+                first = req.state == "pending"
+                req.state = "awaiting_code"
+            self.tg.quiet("answerCallbackQuery", {**answer, "text": "Now reply with your code."})
+            if first:
+                self.edit(req, "Approve pressed: reply with your 6-digit code.", buttons=True)
+                try:
+                    sent = self.tg.call("sendMessage", {
+                        "chat_id": self.tg.chat_id,
+                        "text": f"6-digit code for request {req.rid}:",
+                        "reply_to_message_id": req.msg_id,
+                        "reply_markup": {"force_reply": True,
+                                         "input_field_placeholder": "6-digit code"}})
+                    req.prompt_id = sent["message_id"]
+                except Exception as exc:  # noqa: BLE001
+                    print(f"agent-sudo-rootd: code prompt failed: {exc}", file=sys.stderr)
+
+    def on_message(self, msg: dict) -> None:
+        if ((msg.get("from") or {}).get("id") != self.tg.chat_id
+                or (msg.get("chat") or {}).get("type") != "private"):
+            return
+        text = (msg.get("text") or "").strip().replace(" ", "")
+        if not re.fullmatch(r"\d{6}", text):
+            return
+        with self.lock:
+            waiting = [r for r in self.pending.values() if r.state == "awaiting_code"]
+        reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+        target = [r for r in waiting if reply_to in (r.msg_id, r.prompt_id)] if reply_to else []
+        if not target and len(waiting) == 1:
+            target = waiting
+        if len(target) != 1:
+            if waiting:
+                self.tg.quiet("sendMessage", {"chat_id": self.tg.chat_id, "text":
+                              "Several requests wait for a code: reply to the request's message."})
+            return
+        req = target[0]
+        self.tg.quiet("deleteMessage", {"chat_id": self.tg.chat_id, "message_id": msg["message_id"]})
+        with self.lock:
+            state = self._state()
+            step = totp_match(self.totp_key, text, time.time(), state.get("last_totp_step", -1))
+            if step is not None:
+                state["last_totp_step"] = step
+                self._save_state(state)
+            else:
+                req.attempts += 1
+                attempts = req.attempts
+        if step is not None:
+            self.decide(req, "approved", "tap+totp")
+        elif attempts >= CODE_ATTEMPTS:
+            self.decide(req, "denied", "wrong code")
+        else:
+            self.tg.quiet("sendMessage", {"chat_id": self.tg.chat_id, "text":
+                          f"Wrong code for request {req.rid}: {CODE_ATTEMPTS - attempts} left."})
+
+
+# ---------------------------------------------------------------- serve
+
+def listen(cfg: dict, path: str | None) -> tuple[socket.socket, bool]:
+    if os.environ.get("LISTEN_PID") == str(os.getpid()) and int(os.environ.get("LISTEN_FDS", 0)) >= 1:
+        return socket.socket(fileno=3), True
+    path = path or cfg["socket"]
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(path)
+    os.chmod(path, cfg["socket_mode"])
+    sock.listen(16)
+    return sock, False
+
+
+def self_check() -> str:
+    """Root must only run a root-owned copy that nobody else can modify."""
+    path = os.path.realpath(__file__)
+    for p in (path, os.path.dirname(path)):
+        st = os.stat(p)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            return f"{p} must be owned by root and not writable by group or others"
+    return ""
+
+
+def serve_main(args) -> int:
+    if os.geteuid() != 0 and not args.allow_non_root:
+        print("agent-sudo-rootd: serve must run as root (tests: --allow-non-root)", file=sys.stderr)
+        return EX_USAGE
+    if os.geteuid() == 0:
+        problem = self_check()
+        if problem:
+            print(f"agent-sudo-rootd: {problem}", file=sys.stderr)
+            return EX_USAGE
+    try:
+        cfg = load_config(args.config, args.allow_non_root)
+    except ConfigError as exc:
+        print(f"agent-sudo-rootd: {exc}", file=sys.stderr)
+        return EX_USAGE
+    listener, activated = listen(cfg, args.socket)
+    daemon = Daemon(cfg, listener, activated)
+
+    def stop(_sig, _frame):
+        daemon.stopping = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    daemon.serve()
+    if not activated:
+        try:
+            os.unlink(args.socket or cfg["socket"])
+        except OSError:
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- client
+
+def request_main(args) -> int:
+    def say(text: str) -> None:
+        print(f"agent-sudo: {text}", file=sys.stderr)
+
+    if not args.command:
+        say("put the command after --")
+        return EX_USAGE
+    stdin = b""
+    if args.stdin_file == "-":
+        stdin = sys.stdin.buffer.read()
+    elif args.stdin_file:
+        with open(args.stdin_file, "rb") as fh:
+            stdin = fh.read()
+    payload = {"argv": args.command, "cwd": os.getcwd(), "reason": args.reason,
+               "agent": args.agent or "", "stdin": base64.b64encode(stdin).decode()}
+    if args.timeout:
+        payload["timeout"] = args.timeout
+    data = json.dumps(payload).encode()
+    msg = struct.pack(">I", len(data)) + data
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(args.socket)
+        sent = socket.send_fds(sock, [msg], [sys.stdout.fileno(), sys.stderr.fileno()])
+        sock.sendall(msg[sent:])
+    except OSError as exc:
+        say(f"cannot reach agent-sudo-rootd at {args.socket}: {exc.strerror or exc}")
+        return EX_UNAVAILABLE
+    started = False
+    with sock.makefile("rb") as replies:
+        for line in replies:
+            try:
+                rep = json.loads(line)
+            except ValueError:
+                continue
+            status = rep.get("status")
+            if status == "pending":
+                say(f"waiting for approval on Telegram (request {rep.get('id')}, "
+                    f"up to {rep.get('timeout')} s)")
+            elif status == "approved":
+                started = True
+            elif status == "exit":
+                return int(rep.get("code", 1))
+            elif status in ("denied", "expired", "cancelled"):
+                say(f"request {status}; stop: don't retry or try another route; "
+                    f"tell the user what you wanted to run")
+                return EX_DENIED
+            elif status == "error":
+                say(rep.get("message", "error"))
+                return int(rep.get("rc", EX_UNAVAILABLE))
+    say("agent-sudo-rootd closed the connection"
+        + (" while the command was running; its result is in the root log" if started else ""))
+    return 1 if started else EX_UNAVAILABLE
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="agent-sudo-rootd", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="run the daemon")
+    s.add_argument("--config", default="/etc/agent-sudo-rootd/config")
+    s.add_argument("--socket", help="listen here instead of the configured path")
+    s.add_argument("--allow-non-root", action="store_true", help="tests only")
+    r = sub.add_parser("request", help="send one request (client)")
+    r.add_argument("--socket", default=os.environ.get("AGENT_SUDO_ROOTD_SOCKET",
+                                                      DEFAULTS["socket"]))
+    r.add_argument("--reason", required=True)
+    r.add_argument("--agent")
+    r.add_argument("--timeout", type=int)
+    r.add_argument("--stdin-file", help="file to send as the command's stdin ('-' = own stdin)")
+    r.add_argument("command", nargs=argparse.REMAINDER)
+    args = ap.parse_args(argv)
+    if args.cmd == "serve":
+        return serve_main(args)
+    if args.command and args.command[0] == "--":
+        args.command = args.command[1:]
+    return request_main(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

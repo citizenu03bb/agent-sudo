@@ -1,6 +1,8 @@
 # Plan: approving root requests from a phone (`telegram` backend + `agent-sudo-rootd`)
 
-Status: planned, not started (2026-12-04).
+Status: phase 1 done (2026-12-04): `rootd/agent-sudo-rootd`, tests in
+`tests/rootd.py`. Not installable yet (phase 3), and no backend in
+`agent-sudo` yet (phase 2).
 
 ## Problem
 
@@ -175,6 +177,27 @@ Uninstall removes the units, the copy and `/etc/agent-sudo-rootd/`.
   as much as root. Revisit after phase 1.
 - Other transports (ntfy, Matrix, Signal) behind the same daemon interface?
   Not before the Telegram path is proven.
+
+## Phase 1 notes
+
+- One file, two subcommands: `serve` (the daemon) and `request` (a Python
+  client, because passing file descriptors needs `SCM_RIGHTS`, which Bash
+  can't do). Phase 2 calls `request` from the `telegram` backend.
+- Under root, `serve` refuses to start unless its own file and directory are
+  owned by root and not writable by group or others, and the config is root
+  0600.
+- `--allow-non-root` exists for tests only. It runs commands as the current
+  user and accepts a config file owned by that user.
+- Log record: time, claimed agent, outcome (`approved`, `denied`, `expired`,
+  `cancelled`, `refused`), exit code, cwd, reason, command, `rootd-telegram`,
+  peer uid, peer pid, detected agent, approval (`tap`, `tap+totp`,
+  `wrong code`).
+- Tests (25, about 45 s, Python 3.9 to 3.14): tap and TOTP approval, deny,
+  expiry, client disconnect, wrong user, wrong nonce, code replay, three wrong
+  codes, stdin inline, as an attachment and binary, exit codes (signal, missing
+  command), uid not allowed, too many pending, Telegram unreachable, daemon
+  absent, private config, RFC 6238 vectors. One test checks that command
+  output never reaches the fake Telegram API.
 
 ## Live check results
 
