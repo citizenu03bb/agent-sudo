@@ -18,6 +18,8 @@ export XDG_STATE_HOME=$work/state XDG_CONFIG_HOME=$work/config XDG_CONFIG_DIRS=$
 export FAKE_ZENITY_OUT=$work/dialogs
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-test}
 unset AGENT_SUDO_BACKEND AGENT_SUDO_CONFIRM CLAUDECODE
+# Never reach a real agent-sudo-rootd installed on the test machine.
+export AGENT_SUDO_ROOTD_SOCKET=$work/no-rootd.sock
 
 pass=0 fail=0
 check() {  # name, expected rc, actual rc, [grep pattern that must be in dialogs+stderr]
@@ -211,6 +213,40 @@ assert row[1] == r'agent\tname\nnext'
 assert row[5] == r'first\nsecond\tfield\rslash\\end'
 PYTEST
 check "TSV preserves escaped agent and reason" 0 $?
+
+# auto + phone approval: the telegram backend when the user is away and
+# agent-sudo-rootd is installed. A bound, non-listening socket stands in for
+# the daemon, so the client gets "connection refused" (69): enough to see which
+# backend auto picked.
+sock=$work/rootd.sock
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$sock"
+away() { run env AGENT_SUDO_ROOTD_SOCKET="$sock" FAKE_ID_GROUPS=sudo "$@"; }
+away FAKE_LOCKED=yes agent-sudo --reason away -- id -u
+check "auto: screen locked asks the phone" 69 $? 'seems away from the desktop \(screen locked\)'
+[ "$(last_log 8)" = telegram ];                             check "auto: locked logs telegram" 0 $?
+away FAKE_IDLE_MS=400000 agent-sudo --reason away -- id -u
+check "auto: idle past away_idle asks the phone" 69 $? 'idle for 400s'
+away FAKE_IDLE_MS=10000 agent-sudo --reason here -- id -u
+check "auto: user at the desktop gets the desktop" 77 $? '=== --entry'
+[ "$(last_log 8)" = sudo ];                                 check "auto: present logs sudo" 0 $?
+away FAKE_IDLE_MS=none agent-sudo --reason "no gnome" -- id -u
+check "auto: no idle monitor and unlocked stays on the desktop" 77 $? '=== --entry'
+run env -u WAYLAND_DISPLAY -u DISPLAY AGENT_SUDO_ROOTD_SOCKET="$sock" agent-sudo --reason headless -- id -u
+check "auto: no display asks the phone instead of 69" 69 $? 'no graphical session\): asking on their phone'
+[ "$(last_log 8)" = telegram ];                             check "auto: headless logs telegram" 0 $?
+mkdir -p "$work/no-busctl"; printf '#!/bin/sh\nexit 1\n' >"$work/no-busctl/busctl"; chmod +x "$work/no-busctl/busctl"
+run setpriv --no-new-privs env AGENT_SUDO_ROOTD_SOCKET="$sock" PATH="$work/no-busctl:$PATH" agent-sudo --reason sandboxed -- id -u
+check "auto: sandbox without system bus asks the phone" 69 $? 'sandboxed'
+[ "$(last_log 8)" = telegram ];                             check "auto: sandboxed logs telegram" 0 $?
+echo 'away = desktop' >"$XDG_CONFIG_HOME/agent-sudo/config"
+away FAKE_LOCKED=yes agent-sudo --reason off -- id -u
+check "away = desktop never picks the phone" 77 $? '=== --entry'
+printf 'away_idle = 0\n' >"$XDG_CONFIG_HOME/agent-sudo/config"
+away FAKE_IDLE_MS=999999000 agent-sudo --reason noidle -- id -u
+check "away_idle = 0 ignores idle time" 77 $? '=== --entry'
+rm "$XDG_CONFIG_HOME/agent-sudo/config"
+run env FAKE_ID_GROUPS=sudo FAKE_LOCKED=yes agent-sudo --reason "no rootd" -- id -u
+check "auto: away without agent-sudo-rootd keeps the desktop" 77 $? '=== --entry'
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

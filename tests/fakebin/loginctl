@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Stand-in for loginctl in tests: FAKE_LOCKED=yes|no (default no) is the
+# graphical session's LockedHint; FAKE_SESSION is its id (default 3, "" = none).
+case "$1 $*" in
+  show-user*) echo "${FAKE_SESSION-3}" ;;
+  show-session*) echo "${FAKE_LOCKED:-no}" ;;
+  *) exit 1 ;;
+esac

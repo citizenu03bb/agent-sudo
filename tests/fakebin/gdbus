@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stand-in for gdbus in tests: answers Mutter's GetIdletime with FAKE_IDLE_MS
+# (default 0); unset FAKE_IDLE_MS=none makes the call fail (no GNOME).
+[ "${FAKE_IDLE_MS-0}" = none ] && exit 1
+echo "(uint64 ${FAKE_IDLE_MS-0},)"

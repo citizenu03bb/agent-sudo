@@ -1,8 +1,8 @@
 # Plan: approving root requests from a phone (`telegram` backend + `agent-sudo-rootd`)
 
-Status: phases 1 to 3 done; phase 4 started 2026-12-04: installed on the
-desktop, first live request approved from the phone (see Live check
-results). Phase 3's clean-VM check is still open.
+Status: phases 1 to 3 and 5 done; phase 4 live checks partly done
+(2026-12-04). Open: phase 3's clean-VM check, phase 4's Antigravity and
+escalated Codex runs, and the optional "both" mode of phase 5.
 
 ## Problem
 
@@ -195,6 +195,33 @@ Uninstall removes the units, the copy and `/etc/agent-sudo-rootd/`.
 - Tests: 41 in `tests/rootd.py` (setup with and without TOTP, wrong code,
   unconfirmed sender, missing `/start`, bad token, existing config, staged
   install and purge, needs root, units verify). Python 3.9 and 3.14.
+
+## Phase 5 notes
+
+- `auto` picks `telegram` when agent-sudo-rootd is reachable (its socket
+  exists and the client is installed) and the user seems away. In order:
+  no graphical session; `no_new_privs` with no run0 or no system bus (until
+  now that was exit 69); the graphical session's `LockedHint` from
+  `loginctl show-user $UID -p Display` then `show-session`; idle time from
+  `org.gnome.Mutter.IdleMonitor.GetIdletime` at or past `away_idle` (default
+  300 s, `0` turns it off). Each probe has a 2 s timeout, and no probe
+  needs root or calls sudo. agent-sudo says on stderr why it asks the phone.
+- `away = desktop` turns the automatic choice off; an explicit backend always
+  wins.
+- While the user is away, a fresh sudo login is not used: the request goes to
+  the phone even if sudo would have run it without a prompt. Being away is
+  exactly when silent root is least wanted, and agent-sudo never probes sudo
+  to find out.
+- The skill now asks for a 6-minute tool timeout on every call, since an
+  agent can't know in advance where the request will go.
+- Not done: the optional "both" mode (desktop dialog and phone at once, first
+  answer wins). With sudo, the dialog is sudo's askpass, so running a race
+  would need its own process supervision. Revisit if the away rules turn out
+  to guess wrong in practice.
+- Tests: 13 cases in `tests/run.sh` with fake `loginctl` and `gdbus`, plus a
+  bound, non-listening socket standing in for the daemon. `run.sh` now always
+  points `AGENT_SUDO_ROOTD_SOCKET` at a missing path, so an installed daemon
+  on the test machine is never reached.
 
 ## File ownership (all backends)
 

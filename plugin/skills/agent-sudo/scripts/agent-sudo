@@ -18,9 +18,12 @@
 #           root service on a unix socket (rootd/ in the agent-sudo repo).
 #           Needs no display and works under no_new_privs. Every request is
 #           reviewed; waits up to 5 minutes unless --timeout says otherwise.
-#   auto    sandboxed (no_new_privs)? run0 if the system bus is reachable, else
-#           ask for escalation : in the sudo/wheel/admin group? sudo :
-#           polkit agent running? pkexec : sudo.
+#   auto    the user away and agent-sudo-rootd installed? telegram (away = no
+#           graphical session, screen locked, idle for `away_idle` seconds
+#           (default 300; GNOME), or sandboxed with no system bus; `away =
+#           desktop` turns this off) : sandboxed (no_new_privs)? run0 if the
+#           system bus is reachable, else ask for escalation : in the
+#           sudo/wheel/admin group? sudo : polkit agent running? pkexec : sudo.
 # The password goes from the prompt to sudo or polkit, never through the agent.
 
 set -uo pipefail
@@ -152,6 +155,41 @@ system_bus_reachable() {
     org.freedesktop.DBus GetId >/dev/null 2>&1
 }
 
+# Phone approval (telegram backend) is installed and reachable from here.
+rootd_socket=${AGENT_SUDO_ROOTD_SOCKET:-/run/agent-sudo-rootd.sock}
+rootd_ready() {
+  [ -S "$rootd_socket" ] && [ -x "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/agent-sudo-rootd-client" ]
+}
+
+# Seconds since the last keyboard or mouse input (GNOME/Mutter only).
+idle_seconds() {
+  local ms
+  ms=$(timeout 2 gdbus call --session --dest org.gnome.Mutter.IdleMonitor \
+         --object-path /org/gnome/Mutter/IdleMonitor/Core \
+         --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null |
+       sed -nE 's/^\(uint64 ([0-9]+),\)$/\1/p')
+  [ -n "$ms" ] && echo $((ms / 1000))
+}
+
+# Why a desktop prompt would reach no one; fails when the user is at the desktop.
+away_reason() {
+  local session limit idle
+  if [ -z "${WAYLAND_DISPLAY-}${DISPLAY-}" ]; then echo "no graphical session"; return 0; fi
+  if [ "$nnp" = 1 ] && ! { command -v run0 >/dev/null && system_bus_reachable; }; then
+    echo "sandboxed, no way to reach the desktop"; return 0
+  fi
+  session=$(timeout 2 loginctl show-user "$UID" -p Display --value 2>/dev/null)
+  if [ -n "$session" ] &&
+     [ "$(timeout 2 loginctl show-session "$session" -p LockedHint --value 2>/dev/null)" = yes ]; then
+    echo "screen locked"; return 0
+  fi
+  limit=$(config_get away_idle 300)
+  if [ "$limit" -gt 0 ] 2>/dev/null && idle=$(idle_seconds) && [ "$idle" -ge "$limit" ]; then
+    echo "idle for ${idle}s"; return 0
+  fi
+  return 1
+}
+
 nnp=$(awk '/^NoNewPrivs:/{print $2}' /proc/self/status)
 
 # Dry run (for evaluating agents): record the request as one JSON line and
@@ -172,6 +210,11 @@ case $confirm in auth|always) ;; *) die "unknown confirm setting '$confirm' (aut
 [ "$configured_confirm" != always ] || confirm=always
 
 self=$(readlink -f "${BASH_SOURCE[0]}")
+if [ "$want" = auto ] && [ "$(config_get away telegram)" = telegram ] && rootd_ready &&
+   away=$(away_reason); then
+  echo "agent-sudo: $human seems away from the desktop ($away): asking on their phone" >&2
+  want=telegram
+fi
 if [ "$want" = telegram ]; then
   # No display needed, and a socket works under no_new_privs.
   backend=telegram

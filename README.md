@@ -75,7 +75,7 @@ For agents you drive while away from the screen (Claude Code over Remote Control
    ```
 
    This copies the daemon to `/usr/local/libexec/agent-sudo-rootd` (a root-owned copy, so changes to your clone don't reach root until you re-run it) and the units to `/etc/systemd/system`. It then runs `agent-sudo-rootd setup`: you paste the token, send `/start` to the bot, confirm it was you, and add the TOTP secret to your authenticator app (a QR code if `qrencode` is installed), checking one code. The config goes to `/etc/agent-sudo-rootd/config` (root, 0600). Finally it enables `agent-sudo-rootd.socket`; the service starts on demand and exits after a minute without requests.
-3. Choose the backend for your agents, per shell with `AGENT_SUDO_BACKEND=telegram`, or for good with `backend = telegram` in `~/.config/agent-sudo/config`.
+3. Nothing more is needed: with the default `auto` backend, requests go to your phone when you're away from the desktop (see [Backends](#backends)). To always use the phone, set `AGENT_SUDO_BACKEND=telegram`, or `backend = telegram` in `~/.config/agent-sudo/config`.
 
 Each request arrives with the agent, the reason (marked unverified), the directory, the exact command and its stdin (long stdin as an attached file). Tap Approve, then reply with the 6-digit code; Deny, or no answer within 5 minutes, refuses it. Command output goes to the agent, never to Telegram. Every request is also logged to `/var/log/agent-sudo-rootd.log`, which agents can't edit.
 
@@ -104,7 +104,9 @@ Chosen by, in order: `AGENT_SUDO_BACKEND`, then `backend = ...` in the same conf
 | `pkexec` | our request review, followed by the desktop's polkit authentication |
 | `run0` | our request review every time, followed by polkit authentication via systemd if needed; remembered authentication does not skip review |
 | `telegram` | the request goes to your phone through `agent-sudo-rootd` and runs after you approve there (Approve, then a TOTP code by default). Needs no display and works inside `no_new_privs` sandboxes. Every request is reviewed; it waits up to 5 minutes. Optional, installed separately: see [Phone approval](#phone-approval-optional). `auto` never picks it |
-| `auto` | inside a `no_new_privs` sandbox: run0 if the system bus is reachable, otherwise refuse with a hint to re-run outside the sandbox. Else sudo if you're in the `sudo`, `wheel` or `admin` group, else pkexec if a polkit agent is running, else sudo |
+| `auto` | `telegram` if [phone approval](#phone-approval-optional) is installed and you seem away from the desktop (see below). Otherwise, inside a `no_new_privs` sandbox: run0 if the system bus is reachable, else refuse with a hint to re-run outside the sandbox. Else sudo if you're in the `sudo`, `wheel` or `admin` group, else pkexec if a polkit agent is running, else sudo |
+
+With phone approval installed, `auto` sends a request to your phone instead of the desktop when the desktop prompt would reach no one: there is no graphical session (ssh, a service), the agent is sandboxed with no way to the desktop, your screen is locked (`loginctl` LockedHint), or you have been idle for `away_idle` seconds (default 300; idle time is read from GNOME, so other desktops rely on the lock). agent-sudo says so on stderr. Set `away_idle = 0` to ignore idle time, or `away = desktop` to never pick the phone automatically. An explicit `backend` always wins.
 
 How long a login is remembered is sudo's or polkit's setting, not agent-sudo's: `timestamp_timeout` and `timestamp_type` in sudoers (with `timestamp_type=global`, one login covers every terminal and agent), and the polkit action's `auth_admin_keep` for run0.
 
