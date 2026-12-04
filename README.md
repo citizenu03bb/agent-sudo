@@ -83,6 +83,7 @@ Chosen by, in order: `AGENT_SUDO_BACKEND`, then `backend = ...` in the same conf
 | `sudo` | your sudo login. While it's fresh, nothing to type; when it has expired, agent-sudo's password dialog (`sudo -A`). A successful run renews it, as in a terminal. |
 | `pkexec` | our request review, followed by the desktop's polkit authentication |
 | `run0` | our request review every time, followed by polkit authentication via systemd if needed; remembered authentication does not skip review |
+| `telegram` | in development: the request goes to your phone through `agent-sudo-rootd`, a root service in `rootd/`, and runs after you approve there (Approve, then a TOTP code by default). Needs no display and works inside `no_new_privs` sandboxes. Every request is reviewed; it waits up to 5 minutes. There is no installer yet: see [docs/telegram-backend-plan.md](docs/telegram-backend-plan.md) |
 | `auto` | inside a `no_new_privs` sandbox: run0 if the system bus is reachable, otherwise refuse with a hint to re-run outside the sandbox. Else sudo if you're in the `sudo`, `wheel` or `admin` group, else pkexec if a polkit agent is running, else sudo |
 
 How long a login is remembered is sudo's or polkit's setting, not agent-sudo's: `timestamp_timeout` and `timestamp_type` in sudoers (with `timestamp_type=global`, one login covers every terminal and agent), and the polkit action's `auth_admin_keep` for run0.
@@ -94,7 +95,7 @@ Requests whose command, agent name, reason and working directory do not fit a co
 | code | meaning |
 |---|---|
 | 77 | denied, or the dialog timed out |
-| 69 | no way to ask from here: no graphical session, or inside a sandbox |
+| 69 | no way to ask from here: no graphical session, inside a sandbox, or (`telegram`) the root service is not running |
 | 64 | usage error |
 | other | the command's own exit code |
 

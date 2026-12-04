@@ -31,14 +31,14 @@ The point is that every root action is attributed to you and logged with your re
    Stdin must end within 10 s (heredocs and small pipes do); a stream that stays open is refused. Binary stdin is shown only as a size and hash, so avoid it. Long requests open a scrollable review window before the password dialog.
 4. **Investigate first without root.** Read-only checks (`systemctl status`, `journalctl --user`, `ls -l`, `cat` of world-readable files) don't need it.
 5. **Destructive operations** (mkfs, dd, partitioning, umount, rm on system paths, chmod/chown -R): first show the identifying evidence in chat (`lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,SERIAL`, `findmnt`, `fuser -vm`), then make the call.
-6. **Run it in the foreground.** The dialog waits up to 3 minutes (`--timeout` to change it). Don't background it, and don't fire several in parallel.
+6. **Run it in the foreground.** The dialog waits up to 3 minutes (`--timeout` to change it). Don't background it, and don't fire several in parallel. If the user set up phone approval, `agent-sudo` says it is waiting for approval on the user's phone and waits up to 5 minutes: give that call a tool timeout of at least 6 minutes (in Claude Code, Bash `timeout: 360000`).
 
 ## Exit codes
 
 | code | meaning | what to do |
 |---|---|---|
-| 77 | the user clicked Deny, or the dialog timed out | Stop. Don't retry, and don't reach the same result by another route. Say what you wanted to run and ask what they want. |
-| 69 | no way to ask the user from here (no graphical session, or inside a sandbox) | If your harness can run this one call outside its sandbox (e.g. Codex escalation), re-run the same `agent-sudo` call there. Otherwise stop and give the user the exact command to run themselves (in Claude Code, the `!` prefix runs it in-session). Don't try other routes. |
+| 77 | the user clicked Deny, or the dialog or phone request timed out | Stop. Don't retry, and don't reach the same result by another route. Say what you wanted to run and ask what they want. |
+| 69 | no way to ask the user from here (no graphical session, inside a sandbox, or the phone approval service isn't running) | If your harness can run this one call outside its sandbox (e.g. Codex escalation), re-run the same `agent-sudo` call there. Otherwise stop and give the user the exact command to run themselves (in Claude Code, the `!` prefix runs it in-session). Don't try other routes. |
 | 64 | usage error (e.g. missing `--reason`) | Fix the call. |
 | other | the command's own exit code | Handle it normally. |
 

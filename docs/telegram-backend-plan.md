@@ -1,8 +1,9 @@
 # Plan: approving root requests from a phone (`telegram` backend + `agent-sudo-rootd`)
 
-Status: phase 1 done (2026-12-04): `rootd/agent-sudo-rootd`, tests in
-`tests/rootd.py`. Not installable yet (phase 3), and no backend in
-`agent-sudo` yet (phase 2).
+Status: phases 1 and 2 done (2026-12-04): `rootd/agent-sudo-rootd`, the
+`telegram` backend in `scripts/agent-sudo` with its client
+`scripts/agent-sudo-rootd-client`, tests in `tests/rootd.py`. Not installable
+yet (phase 3).
 
 ## Problem
 
@@ -198,6 +199,32 @@ Uninstall removes the units, the copy and `/etc/agent-sudo-rootd/`.
   command), uid not allowed, too many pending, Telegram unreachable, daemon
   absent, private config, RFC 6238 vectors. One test checks that command
   output never reaches the fake Telegram API.
+
+## Phase 2 notes
+
+- The client moved out of the daemon into
+  `plugin/skills/agent-sudo/scripts/agent-sudo-rootd-client`, next to
+  `agent-sudo`, so skill and plugin installs ship it. The daemon file now only
+  has `serve`.
+- `AGENT_SUDO_BACKEND=telegram` (or `backend = telegram`) skips the display
+  and `no_new_privs` checks. `auto` never picks it yet (phase 5).
+- The socket path is `/run/agent-sudo-rootd.sock`, or
+  `AGENT_SUDO_ROOTD_SOCKET`. Pointing it at another daemon gains nothing: the
+  command would run with that daemon's rights.
+- The client runs as a child of `agent-sudo`. A TERM, INT or HUP to
+  `agent-sudo` kills the client, and the daemon then cancels the pending
+  request.
+- New outcomes in the user's `log.tsv`: `approved`, `denied`, `expired`,
+  `cancelled`, `interrupted` (signal), `rootd-unavailable`, and `rootd-lost`
+  (the daemon went away mid-request). Backend column: `telegram`.
+- Tests: the plan put these in `tests/run.sh`, but they live in
+  `tests/rootd.py` (class `AgentSudoBackend`), which already has the fake
+  Telegram API and a real daemon. They cover approve without a display, the
+  5-minute default and an explicit timeout, deny, heredoc stdin, a signal
+  cancelling the request, running under `setpriv --no-new-privs`, the daemon
+  absent, and a dry run never contacting the daemon.
+- The skill tells agents to give the call a tool timeout of at least 6
+  minutes when it waits on the phone.
 
 ## Live check results
 

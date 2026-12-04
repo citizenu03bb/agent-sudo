@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Client for agent-sudo-rootd: send one root request, relay its outcome.
+
+Used by agent-sudo's `telegram` backend. Connects to the daemon's unix socket,
+sends argv, cwd, reason, agent name and stdin, and passes its own stdout and
+stderr so the approved command writes straight to them. The user approves on
+their phone; nothing here can approve.
+
+Exit codes: 77 denied, expired or cancelled; 69 the daemon can't be reached or
+refused to ask; 64 usage; otherwise the command's own exit code.
+--status-file gets one line per step: pending, approved, then the outcome
+(denied, expired, cancelled, error, exit).
+
+Python 3.9+ standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+
+EX_USAGE, EX_UNAVAILABLE, EX_DENIED = 64, 69, 77
+DEFAULT_SOCKET = "/run/agent-sudo-rootd.sock"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="agent-sudo-rootd-client", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--socket", default=os.environ.get("AGENT_SUDO_ROOTD_SOCKET") or DEFAULT_SOCKET)
+    ap.add_argument("--reason", required=True)
+    ap.add_argument("--agent", default="")
+    ap.add_argument("--timeout", type=int)
+    ap.add_argument("--stdin-file", help="file to send as the command's stdin ('-' = own stdin)")
+    ap.add_argument("--status-file", help="append each step's status here")
+    ap.add_argument("command", nargs=argparse.REMAINDER)
+    args = ap.parse_args(argv)
+    if args.command and args.command[0] == "--":
+        args.command = args.command[1:]
+
+    def say(text: str) -> None:
+        print(f"agent-sudo: {text}", file=sys.stderr, flush=True)
+
+    def status(word: str) -> None:
+        if args.status_file:
+            with open(args.status_file, "a") as fh:
+                fh.write(word + "\n")
+
+    if not args.command:
+        say("put the command after --")
+        return EX_USAGE
+    if args.timeout is not None and args.timeout <= 0:
+        say("--timeout must be a positive number of seconds")
+        return EX_USAGE
+    stdin = b""
+    if args.stdin_file == "-":
+        stdin = sys.stdin.buffer.read()
+    elif args.stdin_file:
+        with open(args.stdin_file, "rb") as fh:
+            stdin = fh.read()
+    payload = {"argv": args.command, "cwd": os.getcwd(), "reason": args.reason,
+               "agent": args.agent, "stdin": base64.b64encode(stdin).decode()}
+    if args.timeout:
+        payload["timeout"] = args.timeout
+    data = json.dumps(payload).encode()
+    msg = struct.pack(">I", len(data)) + data
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(args.socket)
+        sent = socket.send_fds(sock, [msg], [sys.stdout.fileno(), sys.stderr.fileno()])
+        sock.sendall(msg[sent:])
+    except OSError as exc:
+        status("error")
+        say(f"cannot reach agent-sudo-rootd at {args.socket} ({exc.strerror or exc}); "
+            f"the phone approval service is not installed or not running")
+        return EX_UNAVAILABLE
+    started = False
+    with sock.makefile("rb") as replies:
+        for line in replies:
+            try:
+                rep = json.loads(line)
+            except ValueError:
+                continue
+            state = rep.get("status")
+            if state == "pending":
+                status("pending")
+                say(f"waiting for approval on the user's phone (request {rep.get('id')}, "
+                    f"up to {rep.get('timeout')} s); keep waiting, don't start another request")
+            elif state == "approved":
+                started = True
+                status("approved")
+            elif state == "exit":
+                status("exit")
+                return int(rep.get("code", 1))
+            elif state in ("denied", "expired", "cancelled"):
+                status(state)
+                say(f"request {state} on the user's phone; stop: don't retry or try another "
+                    f"route (sudo, pkexec, plain systemctl...); tell the user what you wanted to run")
+                return EX_DENIED
+            elif state == "error":
+                status("error")
+                say(rep.get("message", "error"))
+                return int(rep.get("rc", EX_UNAVAILABLE))
+    status("error")
+    say("agent-sudo-rootd closed the connection"
+        + (" while the command was running; its result is in the root log" if started else ""))
+    return 1 if started else EX_UNAVAILABLE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

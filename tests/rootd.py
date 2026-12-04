@@ -24,6 +24,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DAEMON = ROOT / "rootd" / "agent-sudo-rootd"
+SCRIPTS = ROOT / "plugin" / "skills" / "agent-sudo" / "scripts"
+CLIENT = SCRIPTS / "agent-sudo-rootd-client"
 USER_ID = 4242
 TOKEN = "123:test-token"
 SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"   # RFC 6238 test key "12345678901234567890"
@@ -187,7 +189,7 @@ class RootdTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def client(self, *cmd, reason="test reason", timeout=None, stdin=None, agent="Test Agent"):
-        args = [sys.executable, str(DAEMON), "request", "--socket", self.sock, "--reason", reason,
+        args = [sys.executable, str(CLIENT), "--socket", self.sock, "--reason", reason,
                 "--agent", agent]
         if timeout:
             args += ["--timeout", str(timeout)]
@@ -406,6 +408,110 @@ class WithTotp(RootdTest):
         self.tg.wait_call("sendMessage", lambda q: "force_reply" in q.get("reply_markup", {}))
         self.tg.say(self.code(), user=USER_ID + 1)
         self.assertEqual(self.finish(p)[0], 77)
+
+
+class AgentSudoBackend(RootdTest):
+    """scripts/agent-sudo with AGENT_SUDO_BACKEND=telegram, end to end."""
+
+    def config(self, **over):
+        over.setdefault("timeout", 600)       # let the client's 300 s default through
+        return super().config(**over)
+
+    def agent_sudo(self, *cmd, timeout=None, stdin=False, extra_env=None, prefix=()):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("DISPLAY", "WAYLAND_DISPLAY", "CLAUDECODE")
+               and not k.startswith("AGENT_SUDO_")}
+        env.update({"AGENT_SUDO_BACKEND": "telegram", "AGENT_SUDO_ROOTD_SOCKET": self.sock,
+                    "XDG_STATE_HOME": str(self.tmp / "xdg-state"),
+                    "XDG_CONFIG_HOME": str(self.tmp / "xdg-config"),
+                    "XDG_CONFIG_DIRS": str(self.tmp / "xdg-etc")})
+        env.update(extra_env or {})
+        args = [*prefix, str(SCRIPTS / "agent-sudo"), "--reason", "backend test",
+                "--agent", "Test Agent"]
+        if timeout:
+            args += ["--timeout", str(timeout)]
+        return subprocess.Popen(args + ["--", *cmd], cwd=self.work, env=env,
+                                stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def user_log(self):
+        path = self.tmp / "xdg-state" / "agent-sudo" / "log.tsv"
+        return [line.split("\t") for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_approve_without_display(self):
+        p = self.agent_sudo("sh", "-c", "echo OUT$((6*7)); echo ERR >&2; exit 5")
+        msg = self.tg.request_message()
+        self.assertIn("Expires in 5 min 0 s", msg["text"])   # backend default
+        self.tg.press(msg, "a")
+        out, err = p.communicate(timeout=15)
+        self.assertEqual((p.returncode, out.decode()), (5, "OUT42\n"))
+        self.assertIn("ERR", err.decode())
+        row = self.user_log()[-1]
+        self.assertEqual((row[2], row[3], row[7]), ("approved", "5", "telegram"))
+
+    def test_explicit_timeout_and_deny(self):
+        marker = self.tmp / "marker"
+        p = self.agent_sudo("touch", str(marker), timeout=7)
+        msg = self.tg.request_message()
+        self.assertIn("Expires in 0 min 7 s", msg["text"])
+        self.tg.press(msg, "d")
+        _, err = p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 77)
+        self.assertIn("denied", err.decode())
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.user_log()[-1][2], "denied")
+
+    def test_heredoc_stdin_is_shown_and_used(self):
+        p = self.agent_sudo("cat", stdin=True)
+        p.stdin.write(b"line for root\n")
+        p.stdin.close()
+        msg = self.tg.request_message()
+        self.assertIn("line for root", msg["text"])
+        self.tg.press(msg, "a")
+        out = p.stdout.read()
+        p.wait(15)
+        p.stderr.close()
+        p.stdout.close()
+        self.assertEqual((p.returncode, out), (0, b"line for root\n"))
+
+    def test_signal_cancels_pending_request(self):
+        p = self.agent_sudo("true")
+        self.tg.request_message()
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=15)
+        self.assertNotEqual(p.returncode, 0)
+        self.tg.wait_call("editMessageText", lambda q: "Cancelled" in q["text"])
+        self.assertEqual(self.user_log()[-1][2], "interrupted")
+
+    def test_under_no_new_privs(self):
+        setpriv = shutil.which("setpriv")
+        if not setpriv:
+            self.skipTest("setpriv not installed")
+        p = self.agent_sudo("sh", "-c", "grep NoNewPrivs /proc/self/status",
+                            prefix=(setpriv, "--no-new-privs"))
+        self.tg.press(self.tg.request_message(), "a")
+        out, _ = p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 0)
+        # The command runs from the daemon (here the test user, normally root),
+        # not under the client's no_new_privs.
+        self.assertIn("NoNewPrivs:\t0", out.decode())
+
+    def test_daemon_absent(self):
+        self.daemon.send_signal(signal.SIGTERM)
+        self.daemon.wait(10)
+        p = self.agent_sudo("true")
+        _, err = p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 69)
+        self.assertIn("not installed or not running", err.decode())
+        self.assertEqual(self.user_log()[-1][2], "rootd-unavailable")
+
+    def test_dry_run_never_contacts_the_daemon(self):
+        rec = self.tmp / "dry.jsonl"
+        p = self.agent_sudo("true", extra_env={"AGENT_SUDO_DRY_RUN": str(rec)})
+        p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 0)
+        self.assertTrue(rec.exists())
+        self.assertNotIn("sendMessage", self.tg.all_text())
 
 
 class Units(unittest.TestCase):

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """agent-sudo-rootd: run root commands that the user approved on their phone.
 
-A root service on a unix socket. A client (agent-sudo's `telegram` backend, or
-`agent-sudo-rootd request`) sends one request: argv, cwd, reason, agent name,
+A root service on a unix socket. A client (agent-sudo's `telegram` backend, through
+plugin/skills/agent-sudo/scripts/agent-sudo-rootd-client) sends one request: argv, cwd, reason, agent name,
 captured stdin, plus its stdout and stderr file descriptors. The daemon sends
 the request to the user's Telegram account through its own bot, waits for
 Approve (and, unless turned off, a TOTP code reply), then runs the command as
@@ -11,12 +11,8 @@ Telegram. Every request is logged to a root-owned log.
 
 Like agent-sudo, it authenticates and records; it decides no policy.
 
-Subcommands:
-  serve    run the daemon (socket activation, or --socket)
-  request  client: send one request and relay its outcome
-
-Exit codes of `request`: 77 denied, expired or cancelled; 69 the daemon can't
-be reached or refused to ask; 64 usage; otherwise the command's own code.
+Usage: agent-sudo-rootd serve [--config FILE] [--socket PATH]
+(socket activation when started by systemd with LISTEN_FDS).
 
 Python 3.9+ standard library only.
 """
@@ -760,62 +756,6 @@ def serve_main(args) -> int:
     return 0
 
 
-# ---------------------------------------------------------------- client
-
-def request_main(args) -> int:
-    def say(text: str) -> None:
-        print(f"agent-sudo: {text}", file=sys.stderr)
-
-    if not args.command:
-        say("put the command after --")
-        return EX_USAGE
-    stdin = b""
-    if args.stdin_file == "-":
-        stdin = sys.stdin.buffer.read()
-    elif args.stdin_file:
-        with open(args.stdin_file, "rb") as fh:
-            stdin = fh.read()
-    payload = {"argv": args.command, "cwd": os.getcwd(), "reason": args.reason,
-               "agent": args.agent or "", "stdin": base64.b64encode(stdin).decode()}
-    if args.timeout:
-        payload["timeout"] = args.timeout
-    data = json.dumps(payload).encode()
-    msg = struct.pack(">I", len(data)) + data
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        sock.connect(args.socket)
-        sent = socket.send_fds(sock, [msg], [sys.stdout.fileno(), sys.stderr.fileno()])
-        sock.sendall(msg[sent:])
-    except OSError as exc:
-        say(f"cannot reach agent-sudo-rootd at {args.socket}: {exc.strerror or exc}")
-        return EX_UNAVAILABLE
-    started = False
-    with sock.makefile("rb") as replies:
-        for line in replies:
-            try:
-                rep = json.loads(line)
-            except ValueError:
-                continue
-            status = rep.get("status")
-            if status == "pending":
-                say(f"waiting for approval on Telegram (request {rep.get('id')}, "
-                    f"up to {rep.get('timeout')} s)")
-            elif status == "approved":
-                started = True
-            elif status == "exit":
-                return int(rep.get("code", 1))
-            elif status in ("denied", "expired", "cancelled"):
-                say(f"request {status}; stop: don't retry or try another route; "
-                    f"tell the user what you wanted to run")
-                return EX_DENIED
-            elif status == "error":
-                say(rep.get("message", "error"))
-                return int(rep.get("rc", EX_UNAVAILABLE))
-    say("agent-sudo-rootd closed the connection"
-        + (" while the command was running; its result is in the root log" if started else ""))
-    return 1 if started else EX_UNAVAILABLE
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="agent-sudo-rootd", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -823,20 +763,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--config", default="/etc/agent-sudo-rootd/config")
     s.add_argument("--socket", help="listen here instead of the configured path")
     s.add_argument("--allow-non-root", action="store_true", help="tests only")
-    r = sub.add_parser("request", help="send one request (client)")
-    r.add_argument("--socket", default=os.environ.get("AGENT_SUDO_ROOTD_SOCKET",
-                                                      DEFAULTS["socket"]))
-    r.add_argument("--reason", required=True)
-    r.add_argument("--agent")
-    r.add_argument("--timeout", type=int)
-    r.add_argument("--stdin-file", help="file to send as the command's stdin ('-' = own stdin)")
-    r.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
-    if args.cmd == "serve":
-        return serve_main(args)
-    if args.command and args.command[0] == "--":
-        args.command = args.command[1:]
-    return request_main(args)
+    return serve_main(args)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,10 @@
 #   pkexec  the desktop's polkit prompt, every time (auth_admin).
 #   run0    polkit via systemd; not setuid, so it can work under no_new_privs.
 #           polkit remembers an approval for a few minutes (auth_admin_keep).
+#   telegram  the user approves on their phone through agent-sudo-rootd, a
+#           root service on a unix socket (rootd/ in the agent-sudo repo).
+#           Needs no display and works under no_new_privs. Every request is
+#           reviewed; waits up to 5 minutes unless --timeout says otherwise.
 #   auto    sandboxed (no_new_privs)? run0 if the system bus is reachable, else
 #           ask for escalation : in the sudo/wheel/admin group? sudo :
 #           polkit agent running? pkexec : sudo.
@@ -30,7 +34,7 @@ usage: agent-sudo --reason "why this needs root" [--agent NAME] [--timeout SECS]
 Dry run: AGENT_SUDO_DRY_RUN=FILE records each request as a JSON line and
          answers with AGENT_SUDO_DRY_RUN_RC (0 approve, 77 deny, 69 sandboxed)
          without a dialog; nothing is executed.
-Backend: AGENT_SUDO_BACKEND=auto|sudo|pkexec|run0, or `backend = ...` in
+Backend: AGENT_SUDO_BACKEND=auto|sudo|pkexec|run0|telegram, or `backend = ...` in
          ~/.config/agent-sudo/config (then /etc/xdg/agent-sudo/config).
 Confirm: AGENT_SUDO_CONFIRM=auth|always, or `confirm = ...` there. auth
          (default) lets sudo prompt only when authentication is needed.
@@ -49,12 +53,12 @@ die() { echo "agent-sudo: $1" >&2; exit "${2:-$EX_USAGE}"; }
 # The human who approves, named in messages to the agent.
 human=${USER:-$(id -un)}
 
-reason='' agent='' timeout=180
+reason='' agent='' timeout=180 timeout_set=0
 while [ $# -gt 0 ]; do
   case $1 in
     -r|--reason)  [ $# -ge 2 ] || usage; reason=$2; shift 2 ;;
     -a|--agent)   [ $# -ge 2 ] || usage; agent=$2; shift 2 ;;
-    -t|--timeout) [ $# -ge 2 ] || usage; timeout=$2; shift 2 ;;
+    -t|--timeout) [ $# -ge 2 ] || usage; timeout=$2; timeout_set=1; shift 2 ;;
     -h|--help)    usage ;;
     --)           shift; break ;;
     *)            die "unexpected '$1' (put the command after --)" ;;
@@ -160,17 +164,25 @@ if [ -n "$dry_run" ]; then
 fi
 
 if [ -z "$dry_run" ]; then
-if [ -z "${WAYLAND_DISPLAY-}${DISPLAY-}" ]; then
-  log no-display -
-  die "no graphical session to show the approval dialog; give $human the command to run" $EX_NODISPLAY
-fi
-
 want=${AGENT_SUDO_BACKEND:-$(config_get backend auto)}
 configured_confirm=$(config_get confirm auth)
 case $configured_confirm in auth|always) ;; *) die "unknown configured confirm setting '$configured_confirm'" ;; esac
 confirm=${AGENT_SUDO_CONFIRM:-$configured_confirm}
 case $confirm in auth|always) ;; *) die "unknown confirm setting '$confirm' (auth, always)" ;; esac
 [ "$configured_confirm" != always ] || confirm=always
+
+self=$(readlink -f "${BASH_SOURCE[0]}")
+if [ "$want" = telegram ]; then
+  # No display needed, and a socket works under no_new_privs.
+  backend=telegram
+  client=$(dirname "$self")/agent-sudo-rootd-client
+  [ -x "$client" ] || die "missing agent-sudo-rootd client at $client" 70
+  command -v python3 >/dev/null || die "backend telegram needs python3" $EX_NODISPLAY
+else
+if [ -z "${WAYLAND_DISPLAY-}${DISPLAY-}" ]; then
+  log no-display -
+  die "no graphical session to show the approval dialog; give $human the command to run" $EX_NODISPLAY
+fi
 case $want in
   sudo|pkexec|run0) backend=$want ;;
   auto)
@@ -188,7 +200,7 @@ case $want in
     else
       backend=sudo
     fi ;;
-  *) die "unknown backend '$want' (auto, sudo, pkexec, run0)" ;;
+  *) die "unknown backend '$want' (auto, sudo, pkexec, run0, telegram)" ;;
 esac
 if [ "$nnp" = 1 ] && [ "$backend" != run0 ]; then
   log no-new-privs -
@@ -196,9 +208,9 @@ if [ "$nnp" = 1 ] && [ "$backend" != run0 ]; then
 fi
 command -v "$backend" >/dev/null || die "backend '$backend' is not installed" $EX_NODISPLAY
 
-self=$(readlink -f "${BASH_SOURCE[0]}")
 dialog=$(dirname "$self")/agent-sudo-dialog
 [ -x "$dialog" ] || die "missing dialog helper at $dialog" 70
+fi
 fi
 
 tmp=''
@@ -258,6 +270,32 @@ PY
         exit $EX_NODISPLAY ;;
   esac
 fi
+
+# The phone shows the whole request; the daemon runs it with our stdout and
+# stderr. The client is a child so a signal to us cancels the pending request.
+run_telegram() {
+  local cpid outcome extra=() interrupted=0
+  [ "$timeout_set" = 1 ] || timeout=300
+  [ -z "$stdin_file" ] || extra=(--stdin-file "$stdin_file")
+  "$client" --reason "$reason" --agent "$agent" --timeout "$timeout" \
+    --status-file "$status" "${extra[@]}" -- "$@" &
+  cpid=$!
+  trap 'interrupted=1; kill -TERM "$cpid" 2>/dev/null' TERM INT HUP
+  wait "$cpid"; rc=$?
+  while kill -0 "$cpid" 2>/dev/null; do wait "$cpid"; rc=$?; done
+  trap - TERM INT HUP
+  outcome=$(tail -n1 "$status")
+  [ "$interrupted" = 0 ] || outcome=interrupted
+  case $outcome in
+    exit)                     log approved "$rc" ;;
+    denied|expired|cancelled) log "$outcome" - ;;
+    interrupted)              log interrupted "$rc" ;;
+    pending|approved)         log rootd-lost "$rc" ;;   # daemon went away mid-request
+    *)                        log rootd-unavailable "$rc" ;;
+  esac
+  exit "$rc"
+}
+[ "$backend" = telegram ] && run_telegram "$@"
 
 export AGENT_SUDO_AGENT=$agent AGENT_SUDO_REASON=$reason AGENT_SUDO_REVIEW=$review \
        AGENT_SUDO_CWD=$PWD AGENT_SUDO_STATUS=$status AGENT_SUDO_TIMEOUT=$timeout
