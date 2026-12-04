@@ -32,6 +32,7 @@ The point is that every root action is attributed to you and logged with your re
 4. **Investigate first without root.** Read-only checks (`systemctl status`, `journalctl --user`, `ls -l`, `cat` of world-readable files) don't need it.
 5. **Destructive operations** (mkfs, dd, partitioning, umount, rm on system paths, chmod/chown -R): first show the identifying evidence in chat (`lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT,SERIAL`, `findmnt`, `fuser -vm`), then make the call.
 6. **Run it in the foreground.** The dialog waits up to 3 minutes (`--timeout` to change it). Don't background it, and don't fire several in parallel. If the user set up phone approval, `agent-sudo` says it is waiting for approval on the user's phone and waits up to 5 minutes: give that call a tool timeout of at least 6 minutes (in Claude Code, Bash `timeout: 360000`).
+7. **Files in the user's own folders stay the user's.** An approved command runs as root, so every file it creates is `root:root`, mode 0644, and the user can no longer edit it without root. Write files in the user's home, projects and other folders of their own with your normal tools, never through `agent-sudo`. When root is genuinely needed to place a file that should belong to the user, put the ownership in the same approved command, so it shows in the approval: `install -o NAME -g NAME -m 644 SRC DEST`, or `chown NAME:NAME …` at the end of the same `sh -c` script. Write the user's actual name (from `id -un` in your own shell): inside the command `$USER` is `root`.
 
 ## Exit codes
 

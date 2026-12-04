@@ -155,7 +155,7 @@ Uninstall removes the units, the copy and `/etc/agent-sudo-rootd/`.
 | 0 | Decisions: TOTP default on; output never sent to Telegram; command keeps running after the client disconnects; max pending; default timeout | written in this file |
 | 1 | Daemon core: socket, `SO_PEERCRED`, fd passing, exec, root log, TOTP, fake Telegram server for tests (`api_base` config); test mode runs as the current user | hermetic tests pass in CI, never as root |
 | 2 | Client backend `telegram` in `scripts/agent-sudo` + dry-run + tests in `tests/run.sh` against a fake daemon socket | existing tests still pass, new cases cover 0/69/77, stdin and output |
-| 3 | `setup`, units, `install.sh --rootd`, README sections (Backends, Security model, Install) | install, setup and uninstall on a clean VM |
+| 3 | `setup`, units, `install.sh --rootd`, README sections (Backends, Security model, Install, and the file-ownership rule below) | install, setup and uninstall on a clean VM |
 | 4 | Live checks on the real desktop: Claude Code over Remote Control, ssh, Antigravity, Codex (sandboxed and escalated), a `no_new_privs` systemd user service | each result recorded below |
 | 5 | `auto` picks telegram when the user is away: session `LockedHint` via `loginctl`, or idle time; optional "both" mode (desktop dialog and phone, first answer wins) | tests + live check |
 | 6 | Release (minor version bump), release notes | tag pushed (maintainer's step) |
@@ -169,6 +169,25 @@ Uninstall removes the units, the copy and `/etc/agent-sudo-rootd/`.
 - **Codex**: its sandbox blocks the system bus and most of the filesystem.
   Whether it also blocks a connect to `/run/agent-sudo-rootd.sock` is checked
   in phase 4. If it does, the documented path stays "request escalation".
+
+## File ownership (all backends)
+
+Approved commands run as root with umask 022: from `agent-sudo` through
+sudo, pkexec or run0, and from `agent-sudo-rootd` too. Every file they
+create is `root:root` 0644, so in the user's own folders the user can no
+longer edit it without root.
+
+- Skill (done in phase 2): agents write files in the user's own folders with
+  their normal tools, never through `agent-sudo`. When root is genuinely
+  needed to place a file that should stay the user's, the ownership change
+  goes in the same approved command, so it shows in the approval:
+  `install -o NAME -g NAME -m 644 SRC DEST`, or `chown NAME:NAME …` in the
+  same `sh -c` script, with the user's name written out (`$USER` is `root`
+  inside the command).
+- README (phase 3): the same rule, in the Security model section.
+- Rejected: a "run as the requesting user" mode. It gives no root, which is
+  the only reason to call agent-sudo; the agent's own tools already run as
+  that user.
 
 ## Open questions
 
